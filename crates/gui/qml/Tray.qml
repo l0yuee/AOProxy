@@ -16,7 +16,7 @@
 //     显示主窗口
 //     ──────────
 //     规则 · 运行中 1 / 3 ▸     ← 子菜单：每条规则一项，勾选即「启用」开关
-//     全部启用 / 全部停止
+//     全部启动 / 全部停止
 //     ──────────
 //     日志 · info ▸           ← 子菜单：[✓] 启用日志、各级别
 //     ──────────
@@ -58,6 +58,9 @@ SystemTrayIcon {
         if (json === rulesJson)
             return
         rulesJson = json
+        // 先清空再赋值，逼菜单项全部重建：新 Qt 的 Instantiator 认出数据没变就不动它们，
+        // 而被点过的那项勾选已经翻转，操作没成时得靠重建恢复原状。
+        rules = []
         rules = JSON.parse(json)
     }
 
@@ -71,7 +74,9 @@ SystemTrayIcon {
         logSwitch.checked = bridge.loggingEnabled
         for (var i = 0; i < levelItems.count; i++) {
             var item = levelItems.objectAt(i)
-            item.checked = item.level === bridge.logLevel
+            // Instantiator 还在逐个创建时，后面的几项尚不存在。
+            if (item)
+                item.checked = item.level === bridge.logLevel
         }
     }
 

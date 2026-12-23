@@ -739,3 +739,303 @@ async fn forward_absolute_form_reaches_ipv6_origin() {
 
     cancel.cancel();
 }
+
+// ─────────────── 规则停止后的已有连接 ───────────────
+
+/// 一个按需放行响应体的上游：先送出第一块，收到通知后再送完。
+async fn spawn_slow_origin() -> (SocketAddr, Arc<tokio::sync::Notify>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind origin");
+    let addr = listener.local_addr().expect("origin addr");
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::clone(&release);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move {
+                read_head(&mut stream).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 10\r\n\r\nfirst")
+                    .await;
+                gate.notified().await;
+                let _ = stream.write_all(b"final").await;
+            });
+        }
+    });
+    (addr, release)
+}
+
+/// 规则停止（改令牌、换上游、删除同理）时：正在传的响应传完，随后连接关闭，
+/// 不再在旧规则下服务新请求。
+#[tokio::test]
+async fn cancel_finishes_current_response_then_closes_connection() {
+    let (origin, release) = spawn_slow_origin().await;
+    let mut rule = base_rule(Mode::Reverse);
+    rule.target = Some(format!("http://{origin}"));
+    let (proxy, stats, cancel) = start(rule).await;
+
+    let mut s = TcpStream::connect(proxy).await.expect("connect proxy");
+    s.write_all(b"GET /1 HTTP/1.1\r\nhost: p\r\n\r\n").await.expect("write");
+    read_head(&mut s).await.expect("response head");
+    let mut first = [0u8; 5];
+    s.read_exact(&mut first).await.expect("first chunk");
+    // 传输途中流量就该在走，而不是等连接关闭才入账。
+    assert!(stats.snapshot().bytes_down > 0, "{:?}", stats.snapshot());
+
+    cancel.cancel();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // 赶在当前响应结束之前塞进第二个请求，它不该被服务。
+    let _ = s.write_all(b"GET /2 HTTP/1.1\r\nhost: p\r\n\r\n").await;
+    release.notify_waiters();
+
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut rest))
+        .await
+        .expect("连接没有关闭");
+    assert_eq!(rest, b"final");
+    assert_eq!(settled(&stats).await.errors, 0);
+}
+
+/// 空闲的长连接在规则停止时立即关闭。
+#[tokio::test]
+async fn cancel_closes_idle_keep_alive_connection() {
+    let (origin, _) = spawn_origin().await;
+    let mut rule = base_rule(Mode::Reverse);
+    rule.target = Some(format!("http://{origin}"));
+    let (proxy, _stats, cancel) = start(rule).await;
+
+    let mut s = TcpStream::connect(proxy).await.expect("connect proxy");
+    s.write_all(b"GET / HTTP/1.1\r\nhost: p\r\n\r\n").await.expect("write");
+    read_head(&mut s).await.expect("response head");
+    let mut body = [0u8; 2];
+    s.read_exact(&mut body).await.expect("body");
+
+    cancel.cancel();
+    let read = tokio::time::timeout(Duration::from_secs(5), s.read(&mut body)).await;
+    assert!(matches!(read, Ok(Ok(0) | Err(_))), "{read:?}");
+}
+
+/// 服务过请求的长连接空闲到时限被关掉，是正常收尾，不计入错误。
+#[tokio::test(start_paused = true)]
+async fn idle_keep_alive_timeout_is_not_an_error() {
+    let (origin, _) = spawn_origin().await;
+    let mut rule = base_rule(Mode::Reverse);
+    rule.target = Some(format!("http://{origin}"));
+    let (proxy, stats, cancel) = start(rule).await;
+
+    let mut s = TcpStream::connect(proxy).await.expect("connect proxy");
+    s.write_all(b"GET / HTTP/1.1\r\nhost: p\r\n\r\n").await.expect("write");
+    let mut all = Vec::new();
+    s.read_to_end(&mut all).await.expect("read until closed");
+    assert!(all.starts_with(b"HTTP/1.1 200"));
+    assert_eq!(settled(&stats).await.errors, 0);
+    cancel.cancel();
+}
+
+// ─────────────── 上游不应答 ───────────────
+
+/// 上游代理接了连接却一声不吭：限时之后要给客户端一个 504，而不是永远挂着。
+#[tokio::test(start_paused = true)]
+async fn stalled_upstream_times_out() {
+    let silent = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+    let addr = silent.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = silent.accept().await {
+            held.push(stream);
+        }
+    });
+
+    for kind in [UpstreamKind::Http, UpstreamKind::Https, UpstreamKind::Socks5] {
+        let mut rule = base_rule(Mode::Reverse);
+        rule.target = Some("http://example.com".to_owned());
+        rule.upstream = Upstream { kind, ..http_upstream(addr) };
+        let (proxy, stats, cancel) = start(rule).await;
+        // 看门狗一秒一秒地走：时钟是暂停的，直接睡 300 秒会一步跳过去，
+        // 而套接字上的应答是真实 IO，还没来得及送到。
+        let watchdog = async {
+            for _ in 0..300 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        let resp = tokio::select! {
+            resp = round_trip(proxy, "GET / HTTP/1.1\r\nhost: p\r\nconnection: close\r\n\r\n") => resp,
+            _ = watchdog => panic!("{kind:?} 上游不应答时请求一直挂着"),
+        };
+        assert!(resp.starts_with("HTTP/1.1 504"), "{kind:?}: {resp}");
+        assert_eq!(settled(&stats).await.errors, 1);
+        cancel.cancel();
+    }
+}
+
+// ─────────────── 错误应答 ───────────────
+
+/// 请求体很大时，客户端也得把请求写完、收到错误应答，而不是在写到一半时被断开。
+#[tokio::test]
+async fn error_reply_survives_large_request_body() {
+    let mut rule = base_rule(Mode::Reverse);
+    rule.target = Some("http://127.0.0.1:1".to_owned());
+    let (proxy, _stats, cancel) = start(rule).await;
+
+    let body = vec![b'x'; 4 * 1024 * 1024];
+    for _ in 0..10 {
+        let mut s = TcpStream::connect(proxy).await.expect("connect proxy");
+        let head = format!(
+            "POST /v1 HTTP/1.1\r\nhost: p\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        s.write_all(head.as_bytes()).await.expect("write head");
+        s.write_all(&body).await.expect("请求体写到一半连接就断了");
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.expect("read response");
+        assert!(resp.starts_with(b"HTTP/1.1 502"), "{}", String::from_utf8_lossy(&resp));
+    }
+    cancel.cancel();
+}
+
+/// 反向规则的端口被填进 HTTPS_PROXY：给一句能看懂的话，且请求不到目标。
+#[tokio::test]
+async fn connect_to_reverse_rule_is_explained() {
+    let (origin, recorded) = spawn_origin().await;
+    let mut rule = base_rule(Mode::Reverse);
+    rule.target = Some(format!("http://{origin}"));
+    let (proxy, _stats, cancel) = start(rule).await;
+
+    let resp = round_trip(
+        proxy,
+        "CONNECT api.anthropic.com:443 HTTP/1.1\r\nhost: api.anthropic.com:443\r\nconnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 405"), "{resp}");
+    assert!(resp.contains("base URL"), "{resp}");
+    assert!(recorded.lock().is_empty());
+    cancel.cancel();
+}
+
+// ─────────────── WebSocket ───────────────
+
+/// WebSocket 升级要两头都升级成功，之后双向通、计为活跃连接。
+#[tokio::test]
+async fn reverse_relays_websocket_upgrade() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+    let origin = listener.local_addr().expect("addr");
+    let seen = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let head = read_head(&mut stream).await.expect("head");
+        stream
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: abc\r\n\r\nhi")
+            .await
+            .expect("101");
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).await.expect("frame");
+        stream.write_all(&buf).await.expect("echo");
+        head.to_ascii_lowercase()
+    });
+
+    let mut rule = base_rule(Mode::Reverse);
+    rule.target = Some(format!("http://{origin}"));
+    let (proxy, stats, cancel) = start(rule).await;
+    let mut s = TcpStream::connect(proxy).await.expect("connect proxy");
+    s.write_all(b"GET /ws HTTP/1.1\r\nhost: p\r\nconnection: keep-alive, Upgrade\r\nupgrade: websocket\r\nsec-websocket-key: k\r\n\r\n")
+        .await
+        .expect("write");
+    let head = read_head(&mut s).await.expect("head").to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 101"), "{head}");
+    assert!(head.contains("upgrade: websocket"), "{head}");
+    assert!(head.contains("sec-websocket-accept: abc"), "{head}");
+
+    let mut hi = [0u8; 2];
+    s.read_exact(&mut hi).await.expect("early data");
+    assert_eq!(&hi, b"hi");
+    s.write_all(b"ping").await.expect("frame");
+    let mut back = [0u8; 4];
+    s.read_exact(&mut back).await.expect("echo");
+    assert_eq!(&back, b"ping");
+
+    let origin_head = seen.await.expect("origin");
+    assert!(origin_head.contains("connection: upgrade"), "{origin_head}");
+    assert!(origin_head.contains("upgrade: websocket"), "{origin_head}");
+    drop(s);
+    assert_eq!(settled(&stats).await.errors, 0);
+    cancel.cancel();
+}
+
+// ─────────────── SOCKS5 失败路径 ───────────────
+
+/// 以无认证方式连上，按域名请求目标，返回应答码。
+async fn socks5_request_domain(proxy: SocketAddr, name: &[u8], port: u16) -> u8 {
+    let mut s = TcpStream::connect(proxy).await.expect("connect proxy");
+    s.write_all(&[0x05, 0x01, 0x00]).await.expect("greet");
+    let mut two = [0u8; 2];
+    s.read_exact(&mut two).await.expect("method reply");
+    let mut req = vec![0x05, 0x01, 0x00, 0x03, name.len() as u8];
+    req.extend_from_slice(name);
+    req.extend_from_slice(&port.to_be_bytes());
+    s.write_all(&req).await.expect("socks request");
+    let mut reply = [0u8; 10];
+    s.read_exact(&mut reply).await.expect("socks reply");
+    reply[1]
+}
+
+#[tokio::test]
+async fn socks5_refused_target_is_counted_once() {
+    let (proxy, stats, cancel) = start(base_rule(Mode::Forward)).await;
+    assert_eq!(socks5_request_domain(proxy, b"127.0.0.1", 1).await, 0x05);
+    assert_eq!(settled(&stats).await.errors, 1);
+    cancel.cancel();
+}
+
+/// 域名里夹带换行，想往发给上游代理的 CONNECT 请求里塞首部。
+#[tokio::test]
+async fn socks5_domain_cannot_inject_headers_upstream() {
+    let (upstream, recorded) = spawn_http_upstream(b"").await;
+    let mut rule = base_rule(Mode::Forward);
+    rule.upstream = http_upstream(upstream);
+    let (proxy, _stats, cancel) = start(rule).await;
+
+    let evil = b"a.com:443 HTTP/1.1\r\nX-Injected: yes\r\nX: b";
+    assert_eq!(socks5_request_domain(proxy, evil, 443).await, 0x01);
+    assert!(recorded.lock().is_empty(), "{:?}", recorded.lock());
+    cancel.cancel();
+}
+
+/// 认证失败只计认证失败，不再另计一次连接错误。
+#[tokio::test]
+async fn socks5_auth_failure_is_not_also_an_error() {
+    let mut rule = base_rule(Mode::Forward);
+    rule.auth = basic_auth("u", "p");
+    let (proxy, stats, cancel) = start(rule).await;
+    let mut s = TcpStream::connect(proxy).await.expect("connect proxy");
+    s.write_all(&[0x05, 0x01, 0x02, 0x01, 1, b'u', 1, b'X']).await.expect("auth");
+    let mut all = Vec::new();
+    let _ = s.read_to_end(&mut all).await;
+    drop(s);
+    let snap = settled(&stats).await;
+    assert_eq!((snap.auth_failures, snap.errors), (1, 0));
+    cancel.cancel();
+}
+
+// ─────────────── 上游：SOCKS5 ───────────────
+
+/// 一条 AOProxy 正向规则当另一条的 SOCKS5 上游，带用户名密码；目标域名由远端解析。
+#[tokio::test]
+async fn socks5_upstream_with_credentials() {
+    let (origin, _) = spawn_origin().await;
+    let mut far = base_rule(Mode::Forward);
+    far.auth = basic_auth("u", "p");
+    let (far_addr, far_stats, far_cancel) = start(far).await;
+
+    let mut near = base_rule(Mode::Reverse);
+    near.target = Some(format!("http://localhost:{}", origin.port()));
+    near.upstream = Upstream {
+        kind: UpstreamKind::Socks5,
+        address: Some(far_addr.to_string()),
+        username: Some("u".to_owned()),
+        password: Some("p".to_owned()),
+    };
+    let (proxy, _stats, cancel) = start(near).await;
+    let resp = round_trip(proxy, "GET / HTTP/1.1\r\nhost: p\r\nconnection: close\r\n\r\n").await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert_eq!(far_stats.snapshot().total, 1);
+    cancel.cancel();
+    far_cancel.cancel();
+}

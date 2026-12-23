@@ -14,23 +14,21 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
 
-use http::{Method, Request, Response, StatusCode, Uri};
+use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioIo, TokioTimer};
-use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 
 use crate::config::Rule;
 use crate::engine::auth;
-use crate::engine::counter::{ByteCounters, CountingStream};
 use crate::engine::http_relay::{
-    self, empty_body, relay_response, send_upstream, text_response, BoxError, ProxyBody,
+    self, copy_tunnel, drain_body, empty_body, gateway_error, log_upstream_failure, text_response,
+    BoxError, Destination, ProxyBody, Tunnel, TunnelPeer, TunnelSlot, DRAIN_LIMIT_UNAUTHENTICATED,
 };
 use crate::engine::listener::HANDSHAKE_TIMEOUT;
-use crate::engine::upstream::{self, UpstreamConn};
+use crate::engine::upstream;
+use crate::error::Error;
 use crate::status::Stats;
 
 // ─────────────── 公开入口 ───────────────
@@ -41,6 +39,7 @@ pub async fn handle_forward<S>(
     peer_addr: SocketAddr,
     rule: &Arc<Rule>,
     stats: &Arc<Stats>,
+    cancel: &CancellationToken,
 ) -> Result<(), BoxError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -48,7 +47,10 @@ where
     if stream.peeked() == Some(0x05) {
         handle_socks5(stream, peer_addr, rule, stats).await
     } else {
-        handle_http_proxy(stream, peer_addr, rule, stats).await
+        http_relay::serve_connection(stream, rule, stats, cancel, |req, slot| {
+            serve_http_proxy(req, peer_addr, Arc::clone(rule), Arc::clone(stats), slot)
+        })
+        .await
     }
 }
 
@@ -120,173 +122,80 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PeekStream<S> {
 
 // ─────────────── HTTP 代理 ───────────────
 
-/// CONNECT 已拨通上游、等 hyper 把客户端连接交出来的隧道。
-struct Tunnel {
-    upgrade: hyper::upgrade::OnUpgrade,
-    conn: UpstreamConn,
-    target: String,
-}
-
-/// 服务函数与连接任务之间交接隧道的槽位。一条连接升级之后就不再有下一个请求，
-/// 所以至多装一条。
-type TunnelSlot = Arc<Mutex<Option<Tunnel>>>;
-
-async fn handle_http_proxy<S>(
-    stream: S,
-    peer_addr: SocketAddr,
-    rule: &Arc<Rule>,
-    stats: &Arc<Stats>,
-) -> Result<(), BoxError>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let slot = TunnelSlot::default();
-    let service = {
-        let rule = Arc::clone(rule);
-        let stats = Arc::clone(stats);
-        let slot = Arc::clone(&slot);
-        service_fn(move |req: Request<Incoming>| {
-            let rule = Arc::clone(&rule);
-            let stats = Arc::clone(&stats);
-            let slot = Arc::clone(&slot);
-            async move { serve_http_proxy(req, peer_addr, rule, stats, slot).await }
-        })
-    };
-
-    hyper::server::conn::http1::Builder::new()
-        .timer(TokioTimer::new())
-        .header_read_timeout(HANDSHAKE_TIMEOUT)
-        .serve_connection(TokioIo::new(stream), service)
-        .with_upgrades()
-        .await?;
-
-    // CONNECT 升级后，隧道就在这条连接自己的任务里接着跑，而不是另起任务：
-    // 连接的结算（活跃数减一、线路字节入账）在本函数返回之后才做，隧道若跑在
-    // 别处，结算就发生在隧道还开着的时候——活跃数提前归零，隧道流量只能另记一笔，
-    // 遇上 RST 还会整段丢失。
-    let tunnel = slot.lock().take();
-    if let Some(tunnel) = tunnel {
-        run_tunnel(tunnel, &rule.id, stats).await;
-    }
-    Ok(())
-}
-
 async fn serve_http_proxy(
     req: Request<Incoming>,
     peer_addr: SocketAddr,
     rule: Arc<Rule>,
     stats: Arc<Stats>,
     slot: TunnelSlot,
-) -> Result<Response<ProxyBody>, std::convert::Infallible> {
+) -> Response<ProxyBody> {
     // ── 代理认证 ──
     let credential = req
         .headers()
         .get(http::header::PROXY_AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     if !auth::check_basic(&rule.auth, credential).is_ok() {
-        stats.auth_fail();
-        tracing::warn!(
-            rule_id = %rule.id,
-            "{}",
-            crate::i18n::tr_args("log.auth_failed", &[("peer", &peer_addr.to_string())])
-        );
-        let mut resp = text_response(
-            StatusCode::PROXY_AUTHENTICATION_REQUIRED,
-            "Proxy Authentication Required",
-        );
-        resp.headers_mut().insert(
-            http::header::PROXY_AUTHENTICATE,
-            http::HeaderValue::from_static("Basic realm=\"AOProxy\""),
-        );
-        return Ok(resp);
+        auth::record_failure(&rule, &stats, peer_addr);
+        // CONNECT 没有请求体，后面跟着的都是隧道数据，不能去读。
+        if req.method() != Method::CONNECT {
+            drain_body(req.into_body(), DRAIN_LIMIT_UNAUTHENTICATED).await;
+        }
+        return http_relay::proxy_auth_required();
     }
 
     if req.method() == Method::CONNECT {
-        Ok(handle_connect(req, peer_addr, rule, stats, slot).await)
+        handle_connect(req, peer_addr, &rule, &stats, &slot).await
     } else {
-        Ok(handle_absolute_form(req, rule, stats).await)
+        handle_absolute_form(req, &rule, &stats, &slot).await
     }
 }
 
 /// CONNECT 隧道。先拨通上游再回 200，避免客户端在一个注定失败的隧道里发数据。
 ///
 /// 隧道本身不在这里跑：200 发出去之前 hyper 不会交出连接，所以把拨通的上游
-/// 留在 `slot` 里，由连接任务在 hyper 收尾后接手（见 [`handle_http_proxy`]）。
+/// 留在 `slot` 里，由连接任务在 hyper 收尾后接手（见 [`http_relay::serve_connection`]）。
 async fn handle_connect(
     mut req: Request<Incoming>,
     peer_addr: SocketAddr,
-    rule: Arc<Rule>,
-    stats: Arc<Stats>,
-    slot: TunnelSlot,
+    rule: &Rule,
+    stats: &Stats,
+    slot: &TunnelSlot,
 ) -> Response<ProxyBody> {
     let Some((host, port)) = req
         .uri()
         .authority()
-        .map(|a| a.as_str())
-        .and_then(parse_authority)
+        .and_then(|a| crate::config::parse_host_port(a.as_str()).ok())
     else {
         return text_response(StatusCode::BAD_REQUEST, "Bad CONNECT target");
     };
 
-    let target = crate::config::join_host_port(&host, port);
-    let conn = match upstream::dial(&rule.upstream, &host, port).await {
+    let target = crate::config::join_host_port(host, port);
+    let conn = match upstream::connect(&rule.upstream, host, port, false).await {
         Ok(c) => c,
         Err(e) => {
             stats.error();
-            tracing::warn!(rule_id = %rule.id, "upstream dial failed for {target}: {e}");
-            return text_response(StatusCode::BAD_GATEWAY, "Bad Gateway");
+            log_upstream_failure(&rule.id, &target, &e.localized());
+            return gateway_error(&e);
         }
     };
-
-    tracing::info!(
-        rule_id = %rule.id,
-        "{}",
-        crate::i18n::tr_args(
-            "log.conn_open",
-            &[("peer", &peer_addr.to_string()), ("target", &target)]
-        )
-    );
+    log_tunnel_open(rule, peer_addr, &target);
 
     *slot.lock() = Some(Tunnel {
-        upgrade: hyper::upgrade::on(&mut req),
-        conn,
-        target,
+        client: hyper::upgrade::on(&mut req),
+        upstream: TunnelPeer::Conn(conn),
     });
 
     // 200 的响应体必须为空，其后的字节属于隧道。
     Response::new(empty_body())
 }
 
-/// 等 hyper 交出客户端连接，然后双向转发到隧道关闭。
-///
-/// 隧道里的字节不在这里入账：升级后的连接底下仍是监听器包的那层计数流，
-/// 连接结算时一并算上，这里再记就重复了。
-async fn run_tunnel(tunnel: Tunnel, rule_id: &str, stats: &Stats) {
-    let upgraded = match tunnel.upgrade.await {
-        Ok(upgraded) => upgraded,
-        Err(e) => {
-            stats.error();
-            tracing::debug!(
-                rule_id = %rule_id,
-                "CONNECT upgrade failed for {}: {e}",
-                tunnel.target
-            );
-            return;
-        }
-    };
-
-    let start = Instant::now();
-    let (up, down) = copy_both(&mut TokioIo::new(upgraded), tunnel.conn).await;
+fn log_tunnel_open(rule: &Rule, peer_addr: SocketAddr, target: &str) {
     tracing::info!(
-        rule_id = %rule_id,
+        rule_id = %rule.id,
         "{}",
         crate::i18n::tr_args(
-            "log.tunnel_close",
-            &[
-                ("up", &format_bytes(up)),
-                ("down", &format_bytes(down)),
-                ("dur", &format_duration(start.elapsed())),
-            ],
+            "log.conn_open",
+            &[("peer", &peer_addr.to_string()), ("target", target)]
         )
     );
 }
@@ -294,81 +203,37 @@ async fn run_tunnel(tunnel: Tunnel, rule_id: &str, stats: &Stats) {
 /// 绝对形式请求（`GET http://host/path HTTP/1.1`）：改写成 origin-form 转给上游。
 async fn handle_absolute_form(
     req: Request<Incoming>,
-    rule: Arc<Rule>,
-    stats: Arc<Stats>,
+    rule: &Rule,
+    stats: &Stats,
+    slot: &TunnelSlot,
 ) -> Response<ProxyBody> {
     let uri = req.uri().clone();
-    let Some(authority) = uri.authority().cloned() else {
+    let Some(authority) = uri.authority() else {
         // 没有 authority 说明这不是代理请求，而是把代理端口当普通服务器用了。
-        return text_response(StatusCode::BAD_REQUEST, "Absolute-form URI required");
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "AOProxy: absolute-form URI required. This port is a forward proxy, not an API base URL\n",
+        );
     };
-
-    let use_tls = uri.scheme_str().is_some_and(|s| s.eq_ignore_ascii_case("https"));
-    let default_port = if use_tls { 443 } else { 80 };
+    // 别的 scheme（`wss://`、`ftp://`）不能当成明文 HTTP 发出去。
+    let use_tls = match uri.scheme_str() {
+        Some("http") => false,
+        Some("https") => true,
+        _ => return text_response(StatusCode::BAD_REQUEST, "Unsupported URI scheme"),
+    };
     // `Authority::host()` 给 IPv6 字面量留着方括号（`[::1]`），那是 URL 的语法；
-    // 拨号、SNI 与 `host_header` 要的都是裸地址。
+    // 拨号、SNI 与 `Host` 头要的都是裸地址。
     let host = authority
         .host()
         .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_owned();
-    let port = authority.port_u16().unwrap_or(default_port);
-    let path = uri
-        .path_and_query()
-        .map(|p| p.as_str().to_owned())
-        .unwrap_or_else(|| "/".to_owned());
-
-    let method = req.method().clone();
-    tracing::debug!(
-        rule_id = %rule.id,
-        "{}",
-        crate::i18n::tr_args(
-            "log.request",
-            &[("method", method.as_str()), ("path", http_relay::path_only(&path))]
-        )
-    );
-
-    let (mut parts, body) = req.into_parts();
-    parts.headers = http_relay::strip_hop_by_hop(&parts.headers);
-    http_relay::set_host(
-        &mut parts.headers,
-        &http_relay::host_header(&host, port, default_port),
-    );
-    parts.version = http::Version::HTTP_11;
-    parts.uri = match path.parse::<Uri>() {
-        Ok(u) => u,
-        Err(_) => return text_response(StatusCode::BAD_REQUEST, "Bad request URI"),
+        .trim_end_matches(']');
+    let dest = Destination {
+        use_tls,
+        host,
+        port: authority.port_u16().unwrap_or(if use_tls { 443 } else { 80 }),
+        path: uri.path_and_query().map_or("/", |p| p.as_str()),
     };
-
-    let start = Instant::now();
-    let outbound = Request::from_parts(parts, body);
-    match send_upstream(&rule.upstream, use_tls, &host, port, outbound).await {
-        Ok(resp) => {
-            let is_sse = http_relay::is_event_stream(resp.headers());
-            tracing::info!(
-                rule_id = %rule.id,
-                "{}",
-                crate::i18n::tr_args(
-                    "log.response",
-                    &[
-                        ("status", resp.status().as_str()),
-                        ("dur", &format_duration(start.elapsed())),
-                        ("extra", if is_sse { " · SSE" } else { "" }),
-                    ],
-                )
-            );
-            relay_response(resp)
-        }
-        Err(e) => {
-            stats.error();
-            tracing::warn!(
-                rule_id = %rule.id,
-                "upstream request failed for {}: {e}",
-                crate::config::join_host_port(&host, port)
-            );
-            text_response(StatusCode::BAD_GATEWAY, "Bad Gateway")
-        }
-    }
+    http_relay::forward(req, dest, rule, stats, slot).await
 }
 
 // ─────────────── SOCKS5 ───────────────
@@ -383,62 +248,74 @@ async fn handle_socks5<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    // 协商限时，拨号与隧道不限：前者由客户端掌控节奏，拖着不说完就一直占着连接。
-    let (host, port) = tokio::time::timeout(
+    // 协商由客户端掌控节奏，拖着不说完就一直占着连接，所以限时；拨号另有自己的时限。
+    let Some((host, port)) = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         socks5_negotiate(&mut stream, peer_addr, rule, stats),
     )
     .await
-    .map_err(|_| BoxError::from(format!("SOCKS5 negotiation with {peer_addr} timed out")))??;
+    .map_err(|_| BoxError::from(format!("SOCKS5 negotiation with {peer_addr} timed out")))??
+    else {
+        return Ok(());
+    };
 
     // ── 阶段 4：拨号后再回应答 ──
     let target = crate::config::join_host_port(&host, port);
-    let conn = match upstream::dial(&rule.upstream, &host, port).await {
+    let conn = match upstream::connect(&rule.upstream, &host, port, false).await {
         Ok(c) => c,
         Err(e) => {
+            // 已经记过账、写过日志，不再作为连接错误往上报，免得同一次失败算两遍。
             stats.error();
-            socks5_reply(&mut stream, 0x05).await?; // connection refused
+            log_upstream_failure(&rule.id, &target, &e.localized());
+            socks5_reply(&mut stream, socks5_error_code(&e)).await?;
             shutdown_after_reply(&mut stream).await;
-            return Err(format!("upstream dial failed for {target}: {e}").into());
+            return Ok(());
         }
     };
     socks5_reply(&mut stream, 0x00).await?;
-
-    tracing::info!(
-        rule_id = %rule.id,
-        "{}",
-        crate::i18n::tr_args(
-            "log.conn_open",
-            &[("peer", &peer_addr.to_string()), ("target", &target)]
-        )
-    );
-
-    let start = Instant::now();
-    let (up, down) = copy_both(&mut stream, conn).await;
-    tracing::info!(
-        rule_id = %rule.id,
-        "{}",
-        crate::i18n::tr_args(
-            "log.tunnel_close",
-            &[
-                ("up", &format_bytes(up)),
-                ("down", &format_bytes(down)),
-                ("dur", &format_duration(start.elapsed())),
-            ],
-        )
-    );
+    log_tunnel_open(rule, peer_addr, &target);
+    copy_tunnel(&mut stream, conn, &rule.id).await;
     Ok(())
+}
+
+/// 拨号失败对应的 SOCKS5 应答码（RFC 1928 §6）。
+fn socks5_error_code(e: &Error) -> u8 {
+    use std::io::ErrorKind;
+    match e {
+        Error::UpstreamUnreachable { source, .. } => match source.kind() {
+            ErrorKind::ConnectionRefused => 0x05,
+            ErrorKind::NetworkUnreachable => 0x03,
+            _ => 0x04, // host unreachable，含域名解析失败
+        },
+        Error::UpstreamTimeout { .. } => 0x04,
+        _ => 0x01, // general failure
+    }
+}
+
+/// SOCKS5 客户端送来的域名能不能用。
+///
+/// 这段字节会原样写进发给 HTTP 上游的 CONNECT 请求行：放过换行符，客户端就能往里
+/// 塞自己的首部，而那条连接上带着用户的上游凭据。
+fn valid_domain(name: &str) -> bool {
+    if name.contains(':') {
+        return name.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    !name.is_empty()
+        && !name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "/\\@[]?#".contains(c))
 }
 
 /// SOCKS5 协商：方法选择、用户名密码子协商、CONNECT 请求，返回客户端要连的目标。
 ///
-/// 协商失败时已经回过拒绝应答并关闭了写方向，调用方只需收尾。
+/// 协商失败时已经回过拒绝应答并关闭了写方向，调用方只需收尾。认证没通过返回
+/// `Ok(None)`：它另有计数，不算连接错误。
 async fn socks5_negotiate<S>(
     stream: &mut S,
     peer_addr: SocketAddr,
     rule: &Rule,
     stats: &Stats,
-) -> Result<(String, u16), BoxError>
+) -> Result<Option<(String, u16)>, BoxError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
@@ -456,6 +333,11 @@ where
     if !methods.contains(&wanted) {
         stream.write_all(&[0x05, 0xFF]).await?;
         shutdown_after_reply(stream).await;
+        if credentials.is_some() {
+            // 规则要认证而客户端没带凭据，与 HTTP 那边的 407 是同一回事。
+            auth::record_failure(rule, stats, peer_addr);
+            return Ok(None);
+        }
         return Err(format!("no acceptable SOCKS5 auth method from {peer_addr}").into());
     }
     stream.write_all(&[0x05, wanted]).await?;
@@ -478,15 +360,10 @@ where
         stream.read_exact(&mut pass).await?;
 
         if !auth::check_socks5(&rule.auth, &user, &pass).is_ok() {
-            stats.auth_fail();
-            tracing::warn!(
-                rule_id = %rule.id,
-                "{}",
-                crate::i18n::tr_args("log.auth_failed", &[("peer", &peer_addr.to_string())])
-            );
+            auth::record_failure(rule, stats, peer_addr);
             stream.write_all(&[0x01, 0x01]).await?;
             shutdown_after_reply(stream).await;
-            return Err(format!("SOCKS5 auth failed from {peer_addr}").into());
+            return Ok(None);
         }
         stream.write_all(&[0x01, 0x00]).await?;
     }
@@ -509,10 +386,15 @@ where
             stream.read_exact(&mut len).await?;
             let mut name = vec![0u8; len[0] as usize];
             stream.read_exact(&mut name).await?;
-            (
-                String::from_utf8_lossy(&name).into_owned(),
-                read_port(stream).await?,
-            )
+            let port = read_port(stream).await?;
+            match String::from_utf8(name) {
+                Ok(name) if valid_domain(&name) => (name, port),
+                _ => {
+                    socks5_reply(stream, 0x01).await?;
+                    shutdown_after_reply(stream).await;
+                    return Err(format!("invalid SOCKS5 domain name from {peer_addr}").into());
+                }
+            }
         }
         0x04 => {
             let mut octets = [0u8; 16];
@@ -538,7 +420,7 @@ where
         return Err(format!("unsupported SOCKS5 cmd 0x{:02x} from {peer_addr}", req[1]).into());
     }
 
-    Ok((host, port))
+    Ok(Some((host, port)))
 }
 
 /// 写完拒绝应答后优雅收尾：先刷缓冲，再关闭写方向发出 FIN。
@@ -572,51 +454,6 @@ where
     Ok(u16::from_be_bytes(port))
 }
 
-// ─────────────── 辅助 ───────────────
-
-/// 双向复制到任一端关闭，返回 `(上行, 下行)`：客户端→上游、上游→客户端各送出多少字节。
-///
-/// 隧道以错误收场（多半是某一端被重置）时也返回已经送出的部分。`copy_bidirectional`
-/// 出错时不给计数，所以在上游那一侧套一层计数流自己记。
-async fn copy_both<A, B>(client: &mut A, upstream: B) -> (u64, u64)
-where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
-{
-    let counters = ByteCounters::new();
-    let mut upstream = CountingStream::new(upstream, counters.clone());
-    let _ = tokio::io::copy_bidirectional(client, &mut upstream).await;
-    // 计数流的「上/下」是站在被包的那一端说的：从上游读出的是隧道的下行，
-    // 写进上游的才是上行，这里要对调。
-    let (from_upstream, to_upstream) = counters.get();
-    (to_upstream, from_upstream)
-}
-
-fn parse_authority(authority: &str) -> Option<(String, u16)> {
-    crate::config::parse_host_port(authority)
-        .ok()
-        .map(|(host, port)| (host.to_owned(), port))
-}
-
-pub fn format_bytes(n: u64) -> String {
-    if n < 1024 {
-        format!("{n}B")
-    } else if n < 1024 * 1024 {
-        format!("{:.1}KB", n as f64 / 1024.0)
-    } else {
-        format!("{:.1}MB", n as f64 / 1024.0 / 1024.0)
-    }
-}
-
-pub fn format_duration(d: std::time::Duration) -> String {
-    let ms = d.as_millis();
-    if ms < 1000 {
-        format!("{ms}ms")
-    } else {
-        format!("{:.1}s", d.as_secs_f64())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,70 +479,13 @@ mod tests {
     }
 
     #[test]
-    fn format_helpers() {
-        assert_eq!(format_bytes(512), "512B");
-        assert_eq!(format_bytes(2048), "2.0KB");
-        assert_eq!(format_duration(std::time::Duration::from_millis(250)), "250ms");
-        assert_eq!(format_duration(std::time::Duration::from_millis(1500)), "1.5s");
-    }
-
-    // ── format_bytes 边界值 ──────────────────────────────────
-
-    #[test]
-    fn format_bytes_zero() {
-        assert_eq!(format_bytes(0), "0B");
-    }
-
-    #[test]
-    fn format_bytes_just_below_kb() {
-        assert_eq!(format_bytes(1023), "1023B");
-    }
-
-    #[test]
-    fn format_bytes_exactly_1kb() {
-        // 1024 正好跨越阈值，进入 KB 段
-        assert_eq!(format_bytes(1024), "1.0KB");
-    }
-
-    #[test]
-    fn format_bytes_just_below_mb() {
-        // 1 MB - 1 byte 仍显示 KB
-        let just_under = 1024 * 1024 - 1;
-        assert!(format_bytes(just_under).ends_with("KB"),
-            "expected KB suffix, got {}", format_bytes(just_under));
-    }
-
-    #[test]
-    fn format_bytes_exactly_1mb() {
-        assert_eq!(format_bytes(1024 * 1024), "1.0MB");
-    }
-
-    #[test]
-    fn format_bytes_large_value() {
-        // 10.5 MB
-        assert_eq!(format_bytes(10 * 1024 * 1024 + 512 * 1024), "10.5MB");
-    }
-
-    // ── format_duration 边界值 ───────────────────────────────
-
-    #[test]
-    fn format_duration_zero() {
-        assert_eq!(format_duration(std::time::Duration::from_millis(0)), "0ms");
-    }
-
-    #[test]
-    fn format_duration_just_below_1s() {
-        assert_eq!(format_duration(std::time::Duration::from_millis(999)), "999ms");
-    }
-
-    #[test]
-    fn format_duration_exactly_1s() {
-        assert_eq!(format_duration(std::time::Duration::from_millis(1000)), "1.0s");
-    }
-
-    #[test]
-    fn format_duration_large() {
-        assert_eq!(format_duration(std::time::Duration::from_millis(12500)), "12.5s");
+    fn socks5_domain_must_be_a_plain_host() {
+        for good in ["example.com", "127.0.0.1", "::1", "例子.com", "a_b.internal"] {
+            assert!(valid_domain(good), "{good}");
+        }
+        for bad in ["", "a.com:443", "a b", "a\r\nX-Injected: 1", "a/b", "u@h", "[::1]", "a\0"] {
+            assert!(!valid_domain(bad), "{bad:?}");
+        }
     }
 
     // ── counter 补充：初始值为零 ─────────────────────────────

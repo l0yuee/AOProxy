@@ -25,6 +25,7 @@ fn main() {
                 // 复选框、下拉框都得整块换掉，换一次这里存一份。
                 "qml/ActionButton.qml",
                 "qml/LineInput.qml",
+                "qml/PasswordInput.qml",
                 "qml/ToggleBox.qml",
                 "qml/Dropdown.qml",
             ],
@@ -40,7 +41,6 @@ fn main() {
                 "qml/icons/tray-idle.ico",
                 "qml/icons/tray-active.ico",
             ],
-            ..Default::default()
         })
         .build();
 

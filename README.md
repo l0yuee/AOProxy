@@ -24,7 +24,8 @@
 | 反向 `reverse` | 把 Base URL 指向 AOProxy，请求一律转发到规则里的固定目标 | 使用 API Key 的 Agent |
 | 正向 `forward` | 把 AOProxy 当作代理服务器；同一端口自动识别 SOCKS5、HTTP CONNECT、HTTP 代理 | 使用订阅账号（Claude Pro/Max、ChatGPT）登录的 Agent：OAuth 登录与令牌刷新会访问 API 以外的域名 |
 
-反向模式只改写 `Host`、剥离逐跳首部，`Authorization`、`x-api-key` 等首部原样透传，流式（SSE）响应逐块转发、不缓冲。
+反向模式只改写 `Host`、剥离逐跳首部，`Authorization`、`x-api-key` 等首部原样透传，流式（SSE）响应逐块转发、不缓冲，
+WebSocket 照常升级。
 正向模式的 SOCKS5 只支持 CONNECT。
 
 每条规则的入站可加 TLS 与认证；出站可直连，也可经 HTTP、HTTPS、SOCKS5 上游代理。
@@ -33,7 +34,7 @@
 
 ## 安装
 
-从源码构建，需要最新稳定版 [Rust](https://rustup.rs)（最低 1.88）。
+从源码构建，需要最新稳定版 [Rust](https://rustup.rs)（最低 1.88）。Linux 上另需 C 编译器（Debian / Ubuntu：`sudo apt install build-essential`）。
 
 ### Windows
 
@@ -125,7 +126,8 @@ aoproxy run           # 启动全部已启用的规则，Ctrl+C 退出
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
 ```
 
-PowerShell 中写作 `$env:ANTHROPIC_BASE_URL = 'http://127.0.0.1:8080'`。
+PowerShell 中写作 `$env:ANTHROPIC_BASE_URL = 'http://127.0.0.1:8080'`。启动时的日志与 GUI 规则卡片上的
+「复制接入设置」会给出每条规则该设的变量。
 
 配置文件的位置以 `aoproxy config path` 的输出为准，默认是：
 
@@ -146,12 +148,12 @@ PowerShell 中写作 `$env:ANTHROPIC_BASE_URL = 'http://127.0.0.1:8080'`。
 aoproxy run [选项]
 
   -c, --config <FILE>       配置文件路径（省略时用 GUI 设置页选定的位置，没选过则为平台默认位置）
-  -r, --rule <ID>           只启动指定规则（可重复；省略时启动全部已启用规则）
+  -r, --rule <ID>           只启动指定规则，未启用的也可以（可重复；省略时启动全部已启用规则）
       --log-level <LEVEL>   日志级别 error | warn | info | debug | trace（默认 info）
-  -q, --quiet               静默模式，不输出任何日志
+  -q, --quiet               静默模式，不输出日志；启动失败的原因仍会报出来
 
-临时规则（给出 --listen 时忽略配置文件中的规则，只运行命令行拼出的这一条，不写盘）：
-      --listen <ADDR>       监听地址 主机:端口
+临时规则（给出 --listen 时不读配置文件，只运行命令行拼出的这一条，不写盘；不能与 -c、-r 同用）：
+      --listen <ADDR>       监听地址 IP:端口
       --mode <MODE>         forward | reverse（默认 forward）
       --target <URL>        转发目标，reverse 模式必填
       --auth <USER:PASS>    入站 Basic 认证
@@ -159,8 +161,12 @@ aoproxy run [选项]
       --tls-cert <FILE>     入站 TLS 证书链（PEM，与 --tls-key 同时给出）
       --tls-key <FILE>      入站 TLS 私钥（PEM）
       --upstream <URL>      出站上游 scheme://[用户名:密码@]主机:端口，
-                            scheme 为 direct | http | https | socks5
+                            scheme 为 direct | http | https | socks5；
+                            用户名密码里的特殊字符按百分号编码（@ 写作 %40）
 ```
+
+命令行参数对本机其他用户可见（`ps`）。带凭据的三项也可以改用环境变量给出：`AOPROXY_AUTH`、
+`AOPROXY_AUTH_TOKEN`、`AOPROXY_UPSTREAM`，只在用了 `--listen` 时生效，同时给了命令行参数则以参数为准。
 
 ```bash
 # 只启动 claude 规则，输出 debug 日志
@@ -181,22 +187,28 @@ aoproxy run --listen 127.0.0.1:8080 --mode reverse --target https://api.anthropi
 | `aoproxy config path` | 打印配置文件路径 |
 | `aoproxy config init` | 生成示例配置（文件已存在则报错） |
 | `aoproxy config check` | 校验配置文件 |
-| `aoproxy config show` | 以 TOML 格式打印当前配置 |
+| `aoproxy config show` | 以 TOML 格式打印当前配置，**含密码与令牌明文** |
 
 以上命令都可用 `-c <FILE>` 指定其他配置文件。
 
 `aoproxy run` 在配置文件不存在、或一条规则都没能启动（没有启用的规则、端口全被占用……）时报错退出，
 退出码为 1，而不是守着一个什么都没在监听的进程——在 systemd 下这样 `Restart=on-failure` 才能起作用。
-部分规则启动失败时，其余的照常运行。
+部分规则启动失败时，其余的照常运行。参数写错时退出码为 2。
+
+日志写到标准错误，`config show`、`config path` 等的结果写到标准输出。
+
+收到 Ctrl+C 或 SIGTERM 后停止监听，最多等 10 秒让正在传输的响应收尾；再按一次 Ctrl+C 立即退出。
 
 ### 图形界面
 
-运行部署好的 `aoproxy-gui.exe`。它与 CLI 读写同一份配置文件，改动即时保存，没有「保存」按钮。
+运行部署好的 `aoproxy-gui.exe`。它与 CLI 读写同一份配置文件，设置页的改动即时保存。
 
-- **规则**：每条规则一张卡片，显示运行状态、监听地址、模式、流量与连接数；鼠标悬停时可编辑或删除。
-  顶栏有「新建」「全部启用」「全部停止」。规则的「启用」开关打开即启动该规则、关上即停止，
-  并决定它会不会被「全部启用」与开机自启一并启动；卡片上的「启动」「停止」只管这一次，不改开关。
-- **日志**：运行日志。默认关闭，在设置页打开。
+- **规则**：每条规则一张卡片，显示运行状态、监听地址、模式、流量与连接数，启动失败的写明原因；
+  可编辑、删除，或「复制接入设置」（客户端要设的环境变量，含凭据）。顶栏有「新建」「全部启动」「全部停止」。规则的「启用」开关打开即启动该规则、关上即停止，
+  并决定它会不会被「全部启动」与开机自启一并启动；卡片上的「启动」「停止」只管这一次，不改开关。
+  编辑正在运行的规则会让它用新设置重启，只改名称则不会。停止、编辑或删除规则时，正在传输的响应与已建立的隧道
+  会传完，但不再接受新请求。
+- **日志**：运行日志。默认关闭，在本页或设置页打开。
 - **设置**：
   - 界面语言：默认「跟随系统」（中文系统用中文，其他一律英文），在这里选了具体语言之后以你的选择为准，
     选回「跟随系统」即恢复；切换即时生效。日志开关与级别、关闭窗口时是否最小化到托盘。
@@ -207,7 +219,8 @@ aoproxy run --listen 127.0.0.1:8080 --mode reverse --target https://api.anthropi
     程序挪了位置后要重新打开一次。
   - **配置文件**：填另一个文件的完整路径后点「应用」（或点「浏览…」选择）。文件已存在就载入它；
     不存在就把当前配置存过去。定义没变的规则不会被打断，其余正在运行的规则会先停下。
-    「恢复默认」回到平台默认位置。启动时配置文件读不出来（比如格式写错了），顶部会显示原因，
+    「恢复默认」回到平台默认位置。GUI 保存时会重写整个文件，手写的注释不会保留；
+    文件若在外面被改过，GUI 会拒绝覆盖，点「应用」重新载入后再改。启动时配置文件读不出来（比如格式写错了），顶部会显示原因，
     在外面改好后回到这里点「应用」即可重新载入，不必重启。
 
 托盘图标在有规则运行时为彩色、全部停止时为灰色；单击或双击唤回窗口。右键菜单：
@@ -216,7 +229,7 @@ aoproxy run --listen 127.0.0.1:8080 --mode reverse --target https://api.anthropi
 - 「规则」子菜单（标题带运行计数，如「规则 · 运行中 1 / 3」）：每条规则一项，带运行状态
   （如「Claude Code · 运行中」）。勾选即规则卡片上的「启用」开关：勾上即启动，去掉即停止；
   显示的是配置里存下的开关，重启后照旧，配置里没写的规则算未启用；
-- 全部启用、全部停止；
+- 全部启动、全部停止；
 - 「日志」子菜单：开关日志、选择日志级别，与设置页里的是同一项设置；
 - 退出。
 
@@ -271,7 +284,7 @@ address = "proxy.example.com:1080"
 
 ```bash
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
-export OPENAI_BASE_URL=http://127.0.0.1:8081
+export OPENAI_BASE_URL=http://127.0.0.1:8081/v1     # OpenAI 的 Base URL 含 /v1
 ```
 
 **服务器：正向代理，TLS + Basic 认证**
@@ -357,6 +370,7 @@ export ANTHROPIC_CUSTOM_HEADERS='Proxy-Authorization: Basic YWxpY2U6czNjcmV0'   
 ### 入站 TLS
 
 在规则下加 `[rules.tls]`，`cert`、`key` 分别指向 PEM 格式的证书链与私钥，二者必须配对（见上面的服务器示例）。
+请写完整路径：相对路径相对的是程序的工作目录，而不是配置文件所在目录。
 
 ### 安全建议
 
@@ -367,6 +381,8 @@ export ANTHROPIC_CUSTOM_HEADERS='Proxy-Authorization: Basic YWxpY2U6czNjcmV0'   
 ---
 
 ## 测试
+
+CI（`.github/workflows/ci.yml`）在 Linux 与 Windows 上跑核心与命令行测试，在 Linux 上跑 GUI 测试。
 
 核心引擎、配置与命令行回归测试：
 
@@ -380,12 +396,14 @@ Windows 下可用项目自带的 Qt 6.8.3 运行托盘菜单回归测试（需�
 powershell -ExecutionPolicy Bypass -File tools/test-qml.ps1
 ```
 
-配置损坏后的 GUI 设置恢复另有 Rust 回归测试。在 Windows 下运行时将 Qt DLL 目录加入当前进程的 PATH：
+配置损坏后的 GUI 设置恢复、单实例守卫另有 Rust 回归测试。在 Windows 下运行时将 Qt DLL 目录加入当前进程的 PATH：
 
 ```powershell
 $env:PATH = (Resolve-Path third_party/qt/bin).Path + ';' + $env:PATH
-cargo test -p aoproxy-gui --test recovery_settings
+cargo test -p aoproxy-gui
 ```
+
+Linux 上则是 `QMAKE=$(command -v qmake6) cargo test -p aoproxy-gui`。
 
 托盘测试在离屏模式运行真实的 QML 菜单，覆盖启用开关、失败回滚、外部状态同步、配置切换与语言切换。
 其他平台可在单独的构建目录用系统 Qt 的 `qmake` 构建 `crates/gui/tests/qml_tests.pro`，

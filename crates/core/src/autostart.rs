@@ -39,7 +39,18 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
 }
 
 fn current_exe() -> Result<PathBuf> {
-    std::env::current_exe().map_err(Error::Autostart)
+    std::env::current_exe()
+        .map(without_deleted_suffix)
+        .map_err(Error::Autostart)
+}
+
+/// Linux 上程序文件被原地升级替换后，内核给出的路径末尾多出 ` (deleted)`。
+/// 同名的新文件就在那里，登记的应当是它。
+fn without_deleted_suffix(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(real) if !path.exists() && std::path::Path::new(real).exists() => real.into(),
+        _ => path,
+    }
 }
 
 #[cfg(any(test, not(windows)))]

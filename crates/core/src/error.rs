@@ -44,6 +44,9 @@ pub enum Error {
     #[error("unsupported config version {found}, this build understands version {expected}")]
     ConfigVersion { found: u32, expected: u32 },
 
+    #[error("config file `{0}` was changed by another program since it was loaded")]
+    ConfigChangedOnDisk(PathBuf),
+
     // ─────────────── 配置校验 ───────────────
     #[error("rule `{id}`: {reason}")]
     RuleInvalid { id: String, reason: String },
@@ -101,6 +104,9 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    #[error("timed out connecting to `{address}` after {secs}s")]
+    UpstreamTimeout { address: String, secs: u64 },
+
     #[error("SOCKS5 upstream error: {0}")]
     Socks(#[from] tokio_socks::Error),
 
@@ -127,6 +133,7 @@ impl Error {
             Self::ConfigParse { .. } => "err.config_parse",
             Self::ConfigSerialize(_) => "err.config_serialize",
             Self::ConfigVersion { .. } => "err.config_version",
+            Self::ConfigChangedOnDisk(_) => "err.config_changed",
             Self::RuleInvalid { .. } => "err.rule_invalid",
             Self::DuplicateRuleId(_) => "err.duplicate_id",
             Self::ListenConflict { .. } => "err.listen_conflict",
@@ -139,6 +146,7 @@ impl Error {
             Self::Tls(_) => "err.tls",
             Self::Io(_) => "err.io",
             Self::UpstreamUnreachable { .. } => "err.upstream_unreachable",
+            Self::UpstreamTimeout { .. } => "err.upstream_timeout",
             Self::Socks(_) => "err.socks",
             Self::UpstreamConnectRejected { .. } => "err.upstream_rejected",
             Self::InvalidAddress(_) => "err.invalid_address",
@@ -192,7 +200,7 @@ impl Error {
                 args.push(("addr", addr.to_string()));
                 cause = Some(source.to_string());
             }
-            Self::TlsNoCert(path) | Self::TlsNoKey(path) => {
+            Self::ConfigChangedOnDisk(path) | Self::TlsNoCert(path) | Self::TlsNoKey(path) => {
                 args.push(("path", path.display().to_string()));
             }
             Self::Tls(source) => cause = Some(source.to_string()),
@@ -200,6 +208,10 @@ impl Error {
             Self::UpstreamUnreachable { address, source } => {
                 args.push(("address", address.clone()));
                 cause = Some(source.to_string());
+            }
+            Self::UpstreamTimeout { address, secs } => {
+                args.push(("address", address.clone()));
+                args.push(("secs", secs.to_string()));
             }
             Self::Socks(source) => cause = Some(source.to_string()),
             Self::UpstreamConnectRejected { target, status } => {
@@ -242,6 +254,7 @@ fn toml_error_summary(e: &toml::de::Error) -> String {
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
+        .map(redact_toml_value)
         .collect::<Vec<_>>()
         .join("; ");
     if position.is_empty() || position == message {
@@ -249,6 +262,22 @@ fn toml_error_summary(e: &toml::de::Error) -> String {
     } else {
         format!("{position}: {message}")
     }
+}
+
+/// 「类型不对」的说明里带着写错的那个值（``invalid type: integer `987654`, expected a string``），
+/// 而它可能正是漏写引号的密码。只留类型，值不进日志与界面。
+fn redact_toml_value(message: &str) -> String {
+    for prefix in ["invalid type: ", "invalid value: "] {
+        let Some((found, expected)) = message
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.rsplit_once(", expected "))
+        else {
+            continue;
+        };
+        let kind = found.split(['`', '"']).next().unwrap_or_default().trim_end();
+        return format!("{prefix}{kind}, expected {expected}");
+    }
+    message.to_owned()
 }
 
 #[cfg(test)]
@@ -279,6 +308,8 @@ mod tests {
             Error::TlsNoKey(path.clone()),
             Error::Io(io()),
             Error::UpstreamUnreachable { address: "h:1".into(), source: io() },
+            Error::UpstreamTimeout { address: "h:1".into(), secs: 30 },
+            Error::ConfigChangedOnDisk(path.clone()),
             Error::UpstreamConnectRejected { target: "h:1".into(), status: 403 },
             Error::InvalidAddress("h".into()),
             Error::Autostart(io()),
@@ -293,6 +324,20 @@ mod tests {
             }
         }
         i18n::set_language(Language::default());
+    }
+
+    /// 漏写引号的密码不能出现在报错里。
+    #[test]
+    fn parse_error_does_not_echo_the_value() {
+        for text in [
+            "id = 'a'\nmode = 'forward'\nlisten = 'x'\n[auth]\nkind = 'basic'\npassword = 987654321\n",
+            "id = 'a'\nmode = 'forward'\nlisten = 'x'\nenabled = 'hunter2'\n",
+        ] {
+            let source = toml::from_str::<crate::config::Rule>(text).unwrap_err();
+            let shown = Error::ConfigParse { path: "c".into(), source }.localized();
+            assert!(!shown.contains("987654321") && !shown.contains("hunter2"), "{shown}");
+            assert!(shown.contains("expected"), "{shown}");
+        }
     }
 
     /// 带底层原因的错误要把原因带上：「无法绑定」而不说「端口被占用」等于没说。

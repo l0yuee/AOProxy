@@ -34,6 +34,9 @@ pub struct AppBridgeState {
     running_count: i32,
     /// 最近一次操作的错误文案，空串表示无错误。
     last_error: QString,
+    /// 配置文件没能读出来的原因，空串表示读出来了。与 `last_error` 分开：它不是哪次
+    /// 操作的结果，不能被之后某次操作成功清掉，要一直留到换上能用的配置文件。
+    config_error: QString,
     /// 托盘是否可用。Linux 上检测不到 StatusNotifier 时为 false，
     /// 关闭窗口改为退出，避免程序藏进不存在的托盘里找不回来。
     tray_available: bool,
@@ -66,10 +69,14 @@ impl Default for AppBridgeState {
                 .map(|l| path_qstring(&l.default_config_path))
                 .unwrap_or_default(),
             running_count: shared::engine().map_or(0, |e| e.running_count() as i32),
-            // 启动时读配置出的错一开始就挂上：否则只看到一个空列表，不知道为什么。
             last_error: QString::from(
                 launch
-                    .and_then(|l| l.startup_error.as_deref())
+                    .and_then(|l| l.config_warning.as_deref())
+                    .unwrap_or_default(),
+            ),
+            config_error: QString::from(
+                launch
+                    .and_then(|l| l.config_error.as_deref())
                     .unwrap_or_default(),
             ),
             tray_available: super::tray_available(),
@@ -107,6 +114,7 @@ pub mod qobject {
         #[qproperty(QString, default_config_path, cxx_name = "defaultConfigPath")]
         #[qproperty(i32, running_count, cxx_name = "runningCount")]
         #[qproperty(QString, last_error, cxx_name = "lastError")]
+        #[qproperty(QString, config_error, cxx_name = "configError")]
         #[qproperty(bool, tray_available, cxx_name = "trayAvailable")]
         /// 当前语言标签。QML 的 `tr()` 是函数而非属性，绑定不会自动重算；
         /// 让辅助函数在调用 `tr()` 前先读一次这个属性，语言一变绑定即失效重算。
@@ -136,6 +144,12 @@ pub mod qobject {
         #[qsignal]
         #[cxx_name = "configChanged"]
         fn config_changed(self: Pin<&mut AppBridge>);
+
+        /// `saveRule` 有了结果。`error` 为空表示已存下，对话框据此关闭；否则是没存下的
+        /// 原因。存下之后启动失败不算在内，那会显示在规则卡片与 `lastError` 上。
+        #[qsignal]
+        #[cxx_name = "ruleSaved"]
+        fn rule_saved(self: Pin<&mut AppBridge>, error: QString);
 
         /// 启动指定 ID 的规则。
         #[qinvokable]
@@ -169,7 +183,7 @@ pub mod qobject {
         fn check_rule(self: &AppBridge, json: &QString, is_new: bool) -> QString;
 
         /// 新增规则（`is_new`）或按 ID 覆盖已有规则。`json` 为编辑对话框序列化出的
-        /// 规则对象；校验失败时不写盘，错误经 `lastError` 反馈。
+        /// 规则对象；结果经 `ruleSaved` 反馈。
         #[qinvokable]
         #[cxx_name = "saveRule"]
         fn save_rule(self: Pin<&mut AppBridge>, json: &QString, is_new: bool);
@@ -184,6 +198,12 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "ruleJson"]
         fn rule_json(self: &AppBridge, id: &QString) -> QString;
+
+        /// 客户端接入这条规则要用的设置，可直接粘贴到终端里；认不出目标是哪家服务时只给
+        /// Base URL。含凭据。
+        #[qinvokable]
+        #[cxx_name = "clientSetup"]
+        fn client_setup(self: &AppBridge, id: &QString) -> QString;
 
         /// 全局应用设置（语言、日志开关与级别、关闭到托盘），JSON 形式。
         #[qinvokable]
@@ -221,6 +241,11 @@ pub mod qobject {
         #[cxx_name = "applyConfigPath"]
         fn apply_config_path(self: Pin<&mut AppBridge>, path: &QString) -> QString;
 
+        /// 这个路径上有没有文件。换配置文件之前据此问用户是要载入还是新建。
+        #[qinvokable]
+        #[cxx_name = "configPathExists"]
+        fn config_path_exists(self: &AppBridge, path: &QString) -> bool;
+
         /// 文件对话框给的 URL 转成本地路径，不是本地文件时返回空串。
         #[qinvokable]
         #[cxx_name = "urlToPath"]
@@ -254,13 +279,6 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "trFmt"]
         fn tr_fmt(self: &AppBridge, key: &QString, args_json: &QString) -> QString;
-
-        /// 带占位符的词条，如 `{count}`、`{name}`。`args` 是 JSON 对象，
-        /// QML 侧写 `trArgs("gui.x", JSON.stringify({count: 3}))`。
-        /// 走 JSON 而不是逐个参数，是因为 cxx-qt 传不了变长参数表。
-        #[qinvokable]
-        #[cxx_name = "trArgs"]
-        fn tr_args(self: &AppBridge, key: &QString, args: &QString) -> QString;
 
         /// 可选语言列表，JSON 数组，元素为 `{tag, name}`。
         #[qinvokable]
@@ -322,24 +340,33 @@ impl qobject::AppBridge {
     /// 启动规则：在 tokio runtime 上异步调用，结果通过信号通知 QML。
     fn start_rule(self: Pin<&mut Self>, id: &QString) {
         let id_str = id.to_string();
-        self.spawn_rule_op(move |engine| async move { engine.start_rule(&id_str).await });
+        self.spawn_rule_op(move |engine| async move {
+            engine.start_rule(&id_str).await.map_err(|e| e.localized())
+        });
     }
 
     /// 停止规则：在 tokio runtime 上异步调用。
     fn stop_rule(self: Pin<&mut Self>, id: &QString) {
         let id_str = id.to_string();
         self.spawn_rule_op(move |engine| async move {
-            engine.stop_rule(&id_str).await
+            engine.stop_rule(&id_str).await.map_err(|e| e.localized())
         });
     }
 
-    /// 启动全部已启用规则。逐条失败都记在日志里，这里只反馈第一条错误，
-    /// 避免把一串规则 ID 堆到界面的提示条上。
+    /// 启动全部已启用规则。失败的各自在卡片上写着原因，这里只说个总数，
+    /// 免得把一串原因堆到界面的提示条上。
     fn start_all(self: Pin<&mut Self>) {
         self.spawn_rule_op(|engine| async move {
-            match engine.start_all().await.into_iter().next() {
-                Some((_, e)) => Err(e),
-                None => Ok(()),
+            if engine.config().enabled_rules().is_empty() {
+                return Err(i18n::tr("gui.none_enabled").to_owned());
+            }
+            match engine.start_all().await.as_slice() {
+                [] => Ok(()),
+                [(_, e)] => Err(e.localized()),
+                many => Err(i18n::tr_args(
+                    "gui.start_failed_many",
+                    &[("count", &many.len().to_string())],
+                )),
             }
         });
     }
@@ -354,7 +381,10 @@ impl qobject::AppBridge {
     fn set_rule_enabled(self: Pin<&mut Self>, id: &QString, enabled: bool) {
         let id_str = id.to_string();
         self.spawn_rule_op(move |engine| async move {
-            engine.set_rule_enabled(&id_str, enabled).await
+            engine
+                .set_rule_enabled(&id_str, enabled)
+                .await
+                .map_err(|e| e.localized())
         });
     }
 
@@ -362,30 +392,53 @@ impl qobject::AppBridge {
         QString::from(rule_problem(&json.to_string(), is_new).unwrap_or_default().as_str())
     }
 
-    /// 保存规则。JSON 解析失败与配置校验失败走同一条反馈路径：
-    /// 都是"这份表单不能存"，界面只需要一句话说明原因。
+    /// 保存规则。没存下的原因都交给对话框显示，它此时还开着。
     fn save_rule(self: Pin<&mut Self>, json: &QString, is_new: bool) {
-        let text = json.to_string();
-        let rule = match serde_json::from_str::<aoproxy_core::Rule>(&text) {
-            Ok(r) => r,
+        let rule = match serde_json::from_str::<aoproxy_core::Rule>(&json.to_string()) {
+            Ok(rule) => rule,
             Err(e) => {
-                self.report_text(form_error(&e));
+                self.rule_saved(QString::from(form_error(&e).as_str()));
                 return;
             }
         };
-        self.spawn_rule_op(move |engine| async move {
+        let Some(engine) = shared::engine() else {
+            self.rule_saved(QString::from(i18n::tr("gui.no_config")));
+            return;
+        };
+        let qt_thread = self.qt_thread();
+        tokio::spawn(async move {
             // 新建的规则撞上已有 ID 时拒绝：按 ID 覆盖会把那条规则悄无声息地换掉。
             // 编辑对话框保存前已用 checkRule 查过，这里防的是两次操作之间的空档。
-            if is_new && engine.config().rule(&rule.id).is_some() {
-                return Err(Error::DuplicateRuleId(rule.id));
-            }
-            engine.upsert_rule(rule).await
+            let result = if is_new && engine.config().rule(&rule.id).is_some() {
+                Err(Error::DuplicateRuleId(rule.id))
+            } else {
+                engine.upsert_rule(rule).await
+            };
+            qt_thread
+                .queue(move |mut bridge| {
+                    let error = match result {
+                        Ok(start_error) => {
+                            bridge.as_mut().report(match start_error {
+                                Some(e) => Err(e.localized()),
+                                None => Ok(()),
+                            });
+                            String::new()
+                        }
+                        Err(e) => e.localized(),
+                    };
+                    bridge.as_mut().refresh_running_count();
+                    bridge.as_mut().status_changed();
+                    bridge.rule_saved(QString::from(error.as_str()));
+                })
+                .ok();
         });
     }
 
     fn delete_rule(self: Pin<&mut Self>, id: &QString) {
         let id_str = id.to_string();
-        self.spawn_rule_op(move |engine| async move { engine.remove_rule(&id_str).await });
+        self.spawn_rule_op(move |engine| async move {
+            engine.remove_rule(&id_str).await.map_err(|e| e.localized())
+        });
     }
 
     /// 取单条规则的 JSON。ID 为空或查不到时返回新建用的模板，
@@ -396,6 +449,21 @@ impl qobject::AppBridge {
             .and_then(|e| e.config().rule(&id_str).cloned())
             .unwrap_or_else(default_rule);
         QString::from(serde_json::to_string(&rule).unwrap_or_default().as_str())
+    }
+
+    fn client_setup(&self, id: &QString) -> QString {
+        let setting = shared::engine()
+            .and_then(|e| e.config().rule(&id.to_string()).cloned())
+            .and_then(|rule| rule.client_setting(true));
+        let text = match setting {
+            Some(s) => match s.variable {
+                Some(name) if cfg!(windows) => format!("$env:{name}=\"{}\"", s.value),
+                Some(name) => format!("export {name}='{}'", s.value),
+                None => s.value,
+            },
+            None => String::new(),
+        };
+        QString::from(text.as_str())
     }
 
     fn app_config_json(&self) -> QString {
@@ -467,8 +535,14 @@ impl qobject::AppBridge {
             return QString::from(i18n::tr("gui.config_path_relative"));
         }
 
+        // 重新载入当前文件时不动位置记录：本次可能是用 `-c` 临时指定的，不该就此记住。
+        // 位置记录本身坏了则正好借机写好。
+        let relocate = path_qstring(&path) != *self.as_ref().config_path()
+            || config::resolve_config_path(None).is_err();
         let prepared = prepare_config(&path).and_then(|config| {
-            config::set_config_location(&path)?;
+            if relocate {
+                config::set_config_location(&path)?;
+            }
             Ok(config)
         });
         let config = match prepared {
@@ -490,7 +564,10 @@ impl qobject::AppBridge {
             qt_thread
                 .queue(move |mut bridge| {
                     bridge.as_mut().set_config_path(path_qstring(&path));
-                    bridge.as_mut().report_text(String::new());
+                    bridge.as_mut().set_config_error(QString::default());
+                    // 内容有问题的也载入，好让用户在界面上改；但要说一声。
+                    let checked = shared::current_config().validate();
+                    bridge.as_mut().report(checked.map_err(|e| e.localized()));
                     bridge.as_mut().sync_app_state();
                     bridge.as_mut().refresh_running_count();
                     bridge.as_mut().config_changed();
@@ -499,6 +576,10 @@ impl qobject::AppBridge {
                 .ok();
         });
         QString::default()
+    }
+
+    fn config_path_exists(&self, path: &QString) -> bool {
+        Path::new(path.to_string().trim()).exists()
     }
 
     fn url_to_path(&self, url: &QUrl) -> QString {
@@ -561,33 +642,6 @@ impl qobject::AppBridge {
         QString::from(i18n::tr_args(&key.to_string(), &args).as_str())
     }
 
-    /// 占位符全部按字符串替换，数字由 QML 侧 `JSON.stringify` 自然转成
-    /// 数字字面量，这里统一按文本取。解析不了就退回无参词条，
-    /// 让界面上出现原文而不是空白。
-    fn tr_args(&self, key: &QString, args: &QString) -> QString {
-        let key = key.to_string();
-        let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
-            &args.to_string(),
-        ) else {
-            return QString::from(i18n::tr(&key));
-        };
-        let owned: Vec<(String, String)> = map
-            .into_iter()
-            .map(|(k, v)| {
-                let text = match v {
-                    serde_json::Value::String(s) => s,
-                    other => other.to_string(),
-                };
-                (k, text)
-            })
-            .collect();
-        let pairs: Vec<(&str, &str)> = owned
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        QString::from(i18n::tr_args(&key, &pairs).as_str())
-    }
-
     /// 语言下拉框的数据源。`native_name` 用各语言自己的写法，
     /// 用户在看不懂当前界面语言时也能找到自己的那一项。
     fn language_list(&self) -> QString {
@@ -624,7 +678,7 @@ impl qobject::AppBridge {
 // ─────────────────────── 内部辅助 ───────────────────────
 
 impl qobject::AppBridge {
-    /// 在 tokio 上跑一个返回 `Result` 的规则操作，完成后回 Qt 线程
+    /// 在 tokio 上跑一个规则操作（失败时给出面向用户的原因），完成后回 Qt 线程
     /// 刷新运行计数、反馈错误并通知界面。
     ///
     /// 所有改动状态的入口都走这里，保证「操作 → 反馈 → 刷新」三步齐全：
@@ -632,7 +686,7 @@ impl qobject::AppBridge {
     fn spawn_rule_op<F, Fut>(self: Pin<&mut Self>, op: F)
     where
         F: FnOnce(Arc<Engine>) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = aoproxy_core::Result<()>> + Send,
+        Fut: std::future::Future<Output = Result<(), String>> + Send,
     {
         let Some(engine) = shared::engine() else {
             // 配置没读出来，没有引擎可操作。说一声，免得点了没反应。
@@ -652,14 +706,10 @@ impl qobject::AppBridge {
         });
     }
 
-    /// 把操作结果写进 `lastError`：成功清空，失败填 i18n 文案。
+    /// 把操作结果写进 `lastError`：成功清空，失败填原因。
     /// 每次都写是有意的——不清空的话，上一次的失败会一直挂在界面上。
-    fn report(self: Pin<&mut Self>, result: aoproxy_core::Result<()>) {
-        let text = match result {
-            Ok(()) => String::new(),
-            Err(e) => e.localized(),
-        };
-        self.report_text(text);
+    fn report(self: Pin<&mut Self>, result: Result<(), String>) {
+        self.report_text(result.err().unwrap_or_default());
     }
 
     /// 直接写入一条错误文案。空串表示"没有错误"，界面据此收起提示条。
@@ -680,14 +730,12 @@ impl qobject::AppBridge {
             Some(engine) => engine.update_app_config(app),
             // 配置没读出来，存不了盘；完整设置保留在内存，关闭到托盘同样即时生效。
             None => {
-                i18n::set_language(app.effective_language());
-                aoproxy_core::log::set_logging_enabled(app.logging_enabled);
-                aoproxy_core::log::set_level(app.log_level);
+                app.apply();
                 shared::set_fallback_app(app);
                 Ok(())
             }
         };
-        self.as_mut().report(result);
+        self.as_mut().report(result.map_err(|e| e.localized()));
         self.as_mut().sync_app_state();
         self.status_changed();
     }
@@ -762,6 +810,22 @@ fn form_error(e: &serde_json::Error) -> String {
     i18n::tr_args("gui.form_invalid", &[("reason", &e.to_string())])
 }
 
+/// 从 8080 起第一个没被别的规则或程序占用的端口。找不到就还是 8080，保存时会报冲突。
+fn free_port() -> u16 {
+    let config = shared::current_config();
+    let taken: Vec<u16> = config
+        .rules
+        .iter()
+        .filter_map(|r| config::parse_listen(&r.listen).ok())
+        .map(|addr| addr.port())
+        .collect();
+    (8080..8180)
+        .find(|port| {
+            !taken.contains(port) && std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok()
+        })
+        .unwrap_or(8080)
+}
+
 /// 新建规则的默认值：未启用、监听回环、反向模式、直连出网。
 ///
 /// 回环而非 `0.0.0.0`：新规则默认只对本机开放，用户想暴露到公网得自己改，
@@ -773,7 +837,7 @@ fn default_rule() -> aoproxy_core::Rule {
         name: String::new(),
         enabled: false,
         mode: aoproxy_core::Mode::Reverse,
-        listen: "127.0.0.1:8080".to_owned(),
+        listen: format!("127.0.0.1:{}", free_port()),
         target: None,
         upstream: aoproxy_core::Upstream::default(),
         tls: None,

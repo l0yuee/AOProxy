@@ -32,7 +32,7 @@ fn main() {
 
     // 单实例守卫放在最前面：抢不到锁说明已有窗口在跑，把它唤到前台然后安静退出。
     // 早于 runtime 与 Qt 的一切初始化——第二次启动不该闪一下窗口再消失。
-    let show_rx = match single_instance::acquire() {
+    let show_rx = match single_instance::acquire(!args.autostart) {
         single_instance::Acquire::Primary(rx) => rx,
         single_instance::Acquire::Secondary => return,
     };
@@ -59,13 +59,17 @@ fn main() {
     i18n::set_language(Language::detect());
 
     // 配置文件：命令行 `--config` > 设置页记下的位置 > 平台默认。
-    // 位置文件坏了就退回默认位置，同时把错误挂出来，而不是连界面都起不来。
+    //
+    // 位置文件坏了，或指定的文件不在了（所在的盘还没挂载），一律当作配置没读出来：
+    // 换成默认配置接着跑的话，用户看到的是另一份规则，之后的改动还会写进错的文件。
     let default_config_path = config::config_path().unwrap_or_default();
-    let (config_path, location_error) = match config::resolve_config_path(args.config.as_deref()) {
-        Ok(path) => (path, None),
-        Err(e) => (default_config_path.clone(), Some(e)),
+    let (config_path, cfg) = match config::resolve_config_path(args.config.as_deref()) {
+        Ok(path) => {
+            let cfg = load_config(&path, path == default_config_path);
+            (path, cfg)
+        }
+        Err(e) => (default_config_path.clone(), Err(e)),
     };
-    let cfg = load_config(&config_path);
 
     // 用户在设置页选过语言就用选的，没选过跟随系统。
     if let Ok(c) = &cfg {
@@ -80,8 +84,15 @@ fn main() {
     };
     aoproxy_core::log::init(log_enabled, log_level, Some(log_buf.clone()));
 
-    let startup_error = location_error.as_ref().or(cfg.as_ref().err()).map(Error::localized);
-    if let Some(e) = &startup_error {
+    let config_error = cfg.as_ref().err().map(Error::localized);
+    // 文件读得出来、内容却有问题（两条规则撞了端口之类）：照常载入好让用户去改，
+    // 但要说一声，不能等到启动规则时才知道。
+    let config_warning = cfg
+        .as_ref()
+        .ok()
+        .and_then(|c| c.validate().err())
+        .map(|e| e.localized());
+    if let Some(e) = config_error.as_ref().or(config_warning.as_ref()) {
         tracing::error!("{e}");
     }
 
@@ -99,28 +110,37 @@ fn main() {
             config_path,
             default_config_path,
             launched_at_login: args.autostart,
-            startup_error,
+            config_error,
+            config_warning,
         },
     );
 
     // 加载 QML 主界面（通过 cxx-qt-build 打包到资源系统）
-    // 注意：cxx-qt-lib 0.7 没有绑定 rootObjects()，无法在此判断加载是否成功；
-    // QML 出错时 Qt 会自行往 stderr 打印诊断，届时窗口不会出现。
-    //
     // /qt/qml 前缀由 cxx-qt-build 生成的 qrc 决定，是 Qt 6 QML 模块的约定。
     // 写成 qrc:/AOProxy/qml/main.qml 会在运行时报"找不到文件或目录"。
     engine
         .pin_mut()
         .load(&QUrl::from("qrc:/qt/qml/AOProxy/qml/main.qml"));
 
+    // cxx-qt-lib 0.7 没有绑定 rootObjects()，借这个通道判断界面有没有加载出来：
+    // AppBridge 一构造就会把它取走。没取走就是 QML 出错了（Qt 已把诊断打到 stderr），
+    // 此时必须退出——否则留下一个没有窗口的进程，还占着单实例锁，再也打不开。
+    if bridge::shared::take_show_rx().is_some() {
+        eprintln!("AOProxy: failed to load the user interface");
+        std::process::exit(1);
+    }
+
     // exec() 返回 Qt 的退出码，直接作为进程退出码。
     std::process::exit(app.pin_mut().exec());
 }
 
-/// 读配置。文件还不存在算正常：从空配置起步（界面语言跟随系统），第一次改动时写盘。
-fn load_config(path: &std::path::Path) -> aoproxy_core::Result<Config> {
+/// 读配置。默认位置上还没有文件算正常：从空配置起步（界面语言跟随系统），
+/// 第一次改动时写盘。别处的文件是用户指定的，不在就是出了问题。
+fn load_config(path: &std::path::Path, is_default: bool) -> aoproxy_core::Result<Config> {
     match Config::load(path) {
-        Err(Error::ConfigRead { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+        Err(Error::ConfigRead { source, .. })
+            if is_default && source.kind() == std::io::ErrorKind::NotFound =>
+        {
             Ok(Config::default_empty())
         }
         other => other,

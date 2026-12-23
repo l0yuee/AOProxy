@@ -1,7 +1,13 @@
 //! 配置数据结构、读写与校验。
 //!
-//! 所有字段都带有 `#[serde(default)]` 或显式默认值，使得新增字段向后兼容。
+//! 可省略的字段都带 `#[serde(default)]`，新版程序因此读得了旧文件；反过来不行：
+//! 旧版程序见到不认识的字段会报错，而不是悄悄忽略它。
 //! 配置文件路径由[`config_path`]确定；写入前先校验[`Config::validate`]。
+
+mod client;
+mod target;
+
+pub(crate) use target::Target;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -30,6 +36,13 @@ pub struct Config {
     /// 转发规则列表。顺序保留，用于 GUI 显示。
     #[serde(default)]
     pub rules: Vec<Rule>,
+}
+
+/// 只认版本号、忽略其余一切字段，见 [`Config::load`]。
+#[derive(Deserialize)]
+struct VersionProbe {
+    #[serde(default = "default_version")]
+    version: u32,
 }
 
 fn default_version() -> u32 {
@@ -85,85 +98,61 @@ impl Config {
                 path: path.to_owned(),
                 source: e,
             })?;
-        let config: Config =
-            toml::from_str(&content).map_err(|e| Error::ConfigParse {
-                path: path.to_owned(),
-                source: e,
-            })?;
-        if config.version != CONFIG_VERSION {
-            return Err(Error::ConfigVersion {
-                found: config.version,
-                expected: CONFIG_VERSION,
-            });
+        // 版本号先单独看：新版文件多半带着本程序不认识的字段，直接严格解析的话，
+        // 报出来的是「未知字段」，而真正的原因是程序太旧。
+        if let Ok(VersionProbe { version }) = toml::from_str(&content) {
+            if version != CONFIG_VERSION {
+                return Err(Error::ConfigVersion {
+                    found: version,
+                    expected: CONFIG_VERSION,
+                });
+            }
         }
-        Ok(config)
+        toml::from_str(&content).map_err(|e| Error::ConfigParse {
+            path: path.to_owned(),
+            source: e,
+        })
+    }
+
+    /// 写成配置文件时的内容。
+    pub(crate) fn to_file_content(&self) -> Result<String> {
+        Ok(toml::to_string_pretty(self)?)
     }
 
     /// 序列化并写入文件，先写临时文件再原子重命名，防止写到一半崩溃导致配置损坏。
-    ///
-    /// 配置文件若是符号链接（dotfiles 仓库里常见），写到它指向的文件上：
-    /// 直接改名会把链接本身换成一个普通文件，链接那头从此不再更新。
     pub fn save(&self, path: &Path) -> Result<()> {
-        let content = toml::to_string_pretty(self)?;
-        let path = match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
-            }
-            _ => path.to_owned(),
-        };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::ConfigWrite {
-                path: path.clone(),
-                source: e,
-            })?;
-        }
-        let tmp = tmp_path(&path);
-        write_tmp(&tmp, content.as_bytes(), &path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            Error::ConfigWrite {
-                path: tmp.clone(),
-                source: e,
-            }
-        })?;
-        std::fs::rename(&tmp, &path).map_err(|e| Error::ConfigWrite {
-            path: path.clone(),
-            source: e,
-        })?;
-        Ok(())
-    }
-
-    /// 加载配置或（文件不存在时）返回默认值，不创建文件。
-    pub fn load_or_default(path: &Path) -> Result<Self> {
-        if path.exists() {
-            Self::load(path)
-        } else {
-            Ok(Self::default_empty())
-        }
+        write_atomic(path, self.to_file_content()?.as_bytes())
     }
 
     /// 校验全部规则，返回首个错误。
+    ///
+    /// 只看配置本身，不读盘：证书文件在不在、配不配对由 [`Self::verify_tls_pairs`] 查，
+    /// 启动时则由各条规则自己报错——一条规则的证书不见了，不该让其余规则也起不来。
     pub fn validate(&self) -> Result<()> {
-        let mut seen_ids = std::collections::HashSet::new();
-        let mut listen_map: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-
-        for rule in &self.rules {
+        for (i, rule) in self.rules.iter().enumerate() {
             rule.validate()?;
-
-            if !seen_ids.insert(rule.id.clone()) {
-                return Err(Error::DuplicateRuleId(rule.id.clone()));
+            for earlier in &self.rules[..i] {
+                check_pair(earlier, rule)?;
             }
+        }
+        Ok(())
+    }
 
-            if let Ok(addr) = parse_listen(&rule.listen) {
-                let key = addr.to_string();
-                if let Some(first) = listen_map.get(&key) {
-                    return Err(Error::ListenConflict {
-                        first: first.clone(),
-                        second: rule.id.clone(),
-                        addr: key,
-                    });
-                }
-                listen_map.insert(key, rule.id.clone());
+    /// 只校验 `id` 这一条规则，以及它与其余规则之间的冲突。
+    ///
+    /// 改一条规则时用它而不是 [`Self::validate`]：别处若有一条坏规则（手改配置文件
+    /// 留下的），不该连累这一条也存不了——两条都坏的话，就哪条也修不好了。
+    pub fn validate_rule(&self, id: &str) -> Result<()> {
+        let index = self
+            .rules
+            .iter()
+            .position(|r| r.id == id)
+            .ok_or_else(|| Error::UnknownRule(id.to_owned()))?;
+        let rule = &self.rules[index];
+        rule.validate()?;
+        for (i, other) in self.rules.iter().enumerate() {
+            if i != index {
+                check_pair(other, rule)?;
             }
         }
         Ok(())
@@ -199,7 +188,7 @@ impl Config {
     pub fn verify_tls_pairs(&self) -> Result<()> {
         for rule in &self.rules {
             if let Some(tls) = &rule.tls {
-                tls.verify_pair().map_err(|e| Error::rule(&rule.id, e.to_string()))?;
+                tls.verify_pair().map_err(|e| Error::rule(&rule.id, e.localized()))?;
             }
         }
         Ok(())
@@ -242,6 +231,13 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// 把即时生效的几项（界面语言、日志开关与级别）应用到本进程。
+    pub fn apply(&self) {
+        crate::i18n::set_language(self.effective_language());
+        crate::log::set_logging_enabled(self.logging_enabled);
+        crate::log::set_level(self.log_level);
+    }
+
     /// 实际使用的界面语言：用户选过的优先，否则跟随系统（见 [`Language::detect`]）。
     pub fn effective_language(&self) -> Language {
         self.language.unwrap_or_else(Language::detect)
@@ -305,11 +301,10 @@ pub struct Rule {
     #[serde(default)]
     pub enabled: bool,
 
-    /// 转发模式。
-    #[serde(default)]
+    /// 转发模式。必填：漏写时若默认成正向，写了 `target` 的规则就成了开放代理。
     pub mode: Mode,
 
-    /// 监听地址，格式 `host:port`。
+    /// 监听地址，格式 `IP:端口`，另认 `localhost:端口`（即 127.0.0.1）。
     pub listen: String,
 
     /// 反向模式的目标地址（正向模式可省略）。
@@ -337,24 +332,31 @@ impl Rule {
             Mode::Forward => "mode.forward",
             Mode::Reverse => "mode.reverse",
         });
-        if self.mode == Mode::Reverse {
-            if let Some(target) = &self.target {
-                return format!("{mode} → {target}");
-            }
-        }
+        let address = self.upstream.address.as_deref().unwrap_or("");
         let upstream = match self.upstream.kind {
-            UpstreamKind::Direct => tr("upstream.direct").to_owned(),
-            UpstreamKind::Http => {
-                format!("{} {}", tr("upstream.http"), self.upstream.address.as_deref().unwrap_or(""))
-            }
-            UpstreamKind::Https => {
-                format!("{} {}", tr("upstream.https"), self.upstream.address.as_deref().unwrap_or(""))
-            }
-            UpstreamKind::Socks5 => {
-                format!("{} {}", tr("upstream.socks5"), self.upstream.address.as_deref().unwrap_or(""))
-            }
+            UpstreamKind::Direct => None,
+            UpstreamKind::Http => Some(format!("{} {address}", tr("upstream.http"))),
+            UpstreamKind::Https => Some(format!("{} {address}", tr("upstream.https"))),
+            UpstreamKind::Socks5 => Some(format!("{} {address}", tr("upstream.socks5"))),
         };
-        format!("{mode} · {upstream}")
+        // 反向规则也要写明走不走上游：「我的流量有没有经过代理」是最常问的一句。
+        let route = upstream.map_or_else(
+            || tr("upstream.direct").to_owned(),
+            |u| crate::i18n::tr_args("label.via", &[("upstream", &u)]),
+        );
+        match (self.mode, &self.target) {
+            (Mode::Reverse, Some(target)) => format!("{mode} → {target} · {route}"),
+            _ => format!("{mode} · {route}"),
+        }
+    }
+
+    /// 除去名称与启用开关，两条规则的转发行为是否相同。只改了这两项时不必重启规则。
+    pub(crate) fn same_service(&self, other: &Rule) -> bool {
+        Rule {
+            name: other.name.clone(),
+            enabled: other.enabled,
+            ..self.clone()
+        } == *other
     }
 
     /// 校验规则字段的合法性。
@@ -383,16 +385,11 @@ impl Rule {
                 .ok_or_else(|| {
                     Error::rule(id, crate::i18n::tr("valid.target_required"))
                 })?;
-            validate_target_url(id, target)?;
+            Target::parse(target).map_err(|key| Error::rule(id, crate::i18n::tr(key)))?;
         }
 
         // 上游
         self.upstream.validate(id)?;
-
-        // TLS
-        if let Some(tls) = &self.tls {
-            tls.validate(id)?;
-        }
 
         // 认证
         self.auth.validate(id, self.mode)?;
@@ -401,29 +398,39 @@ impl Rule {
     }
 }
 
-fn validate_target_url(rule_id: &str, target: &str) -> Result<()> {
-    use crate::i18n::tr;
-    // 必须以 http:// 或 https:// 开头
-    if !target.starts_with("http://") && !target.starts_with("https://") {
-        return Err(Error::rule(rule_id, tr("valid.target_scheme")));
+/// 两条规则之间的约束：ID 不得重复，监听地址不得重叠。
+fn check_pair(first: &Rule, second: &Rule) -> Result<()> {
+    if first.id == second.id {
+        return Err(Error::DuplicateRuleId(second.id.clone()));
     }
-    // 简单的 URL 解析：去掉 scheme 后必须有非空主机名
-    let without_scheme = target
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    let host = without_scheme.split('/').next().unwrap_or("").split(':').next().unwrap_or("");
-    if host.is_empty() {
-        return Err(Error::rule(rule_id, tr("valid.target_host")));
+    if let (Ok(a), Ok(b)) = (parse_listen(&first.listen), parse_listen(&second.listen)) {
+        if listen_overlaps(a, b) {
+            return Err(Error::ListenConflict {
+                first: first.id.clone(),
+                second: second.id.clone(),
+                addr: b.to_string(),
+            });
+        }
     }
     Ok(())
 }
 
+/// 两个监听地址是否抢同一个端口。`0.0.0.0:P` 与 `127.0.0.1:P` 也算：Linux 上后一个
+/// 绑不上，别的平台上即便都绑上了，请求落到哪条规则也说不清。
+/// 端口 0 由系统分配，彼此不冲突。
+fn listen_overlaps(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port()
+        && a.port() != 0
+        && (a.ip() == b.ip()
+            || (a.is_ipv4() == b.is_ipv4()
+                && (a.ip().is_unspecified() || b.ip().is_unspecified())))
+}
+
 /// 转发模式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     /// 正向代理：目的地由客户端请求决定。
-    #[default]
     Forward,
     /// 反向代理：所有请求转发到固定目标 URL。
     Reverse,
@@ -433,8 +440,8 @@ pub enum Mode {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Upstream {
-    /// 上游类型，默认直连。
-    #[serde(default)]
+    /// 上游类型。整个小节可以省略（即直连），写了小节就必须写明类型：
+    /// 漏写时若默认成直连，填好的上游地址会被悄悄绕过，暴露真实 IP。
     pub kind: UpstreamKind,
 
     /// 上游地址，`direct` 时为空。格式 `host:port`。
@@ -457,6 +464,15 @@ impl Upstream {
         parse_host_port(addr).map_err(|_| Error::InvalidAddress(addr.to_owned()))
     }
 
+    /// 上游凭据。用户名与密码都留空等于没有凭据。
+    pub(crate) fn credentials(&self) -> Option<(&str, &str)> {
+        match (self.username.as_deref(), self.password.as_deref()) {
+            (Some(""), Some("")) => None,
+            (Some(u), Some(p)) => Some((u, p)),
+            _ => None,
+        }
+    }
+
     fn validate(&self, rule_id: &str) -> Result<()> {
         use crate::i18n::tr;
         if self.kind != UpstreamKind::Direct {
@@ -470,6 +486,14 @@ impl Upstream {
                 return Err(Error::rule(rule_id, tr("valid.upstream_auth")));
             }
             _ => {}
+        }
+        // SOCKS5 的用户名密码各用一个字节表示长度，且不得为空（RFC 1929）。
+        if self.kind == UpstreamKind::Socks5 {
+            if let Some((u, p)) = self.credentials() {
+                if !(1..=255).contains(&u.len()) || !(1..=255).contains(&p.len()) {
+                    return Err(Error::rule(rule_id, tr("valid.upstream_socks_auth")));
+                }
+            }
         }
         Ok(())
     }
@@ -501,39 +525,15 @@ pub struct TlsConfig {
 }
 
 impl TlsConfig {
-    /// 深度校验：解析证书与私钥，确认二者能组成可用的 TLS 配置。
+    /// 读出证书与私钥，确认二者能组成可用的 TLS 配置。
     ///
-    /// [`Self::validate`] 只查文件是否存在——它在每次 [`Config::validate`] 里都会跑，
-    /// 不该为此读盘解析。私钥与证书是否配对必须真正解析才知道，故单列一个方法，
-    /// 由 `aoproxy config check` 与 GUI 保存规则时显式调用。
+    /// 要读盘解析，所以不在 [`Config::validate`] 里跑，由 `aoproxy config check` 与
+    /// GUI 保存规则时显式调用；规则启动时会再查一遍。
     ///
-    /// 错误原样来自 TLS 层（`err.tls_no_cert` / `err.tls_no_key` / `err.tls`），
-    /// 已带文件路径，调用方按需补规则上下文。
+    /// 错误原样来自 TLS 层（`err.tls_file_read` / `err.tls_no_cert` / `err.tls_no_key` /
+    /// `err.tls`），已带文件路径，调用方按需补规则上下文。
     pub fn verify_pair(&self) -> Result<()> {
         crate::engine::tls::build_acceptor(self).map(|_| ())
-    }
-
-    fn validate(&self, rule_id: &str) -> Result<()> {
-        use crate::i18n::tr_args;
-        if !self.cert.exists() {
-            return Err(Error::rule(
-                rule_id,
-                tr_args(
-                    "valid.tls_cert_missing",
-                    &[("path", &self.cert.display().to_string())],
-                ),
-            ));
-        }
-        if !self.key.exists() {
-            return Err(Error::rule(
-                rule_id,
-                tr_args(
-                    "valid.tls_key_missing",
-                    &[("path", &self.key.display().to_string())],
-                ),
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -541,8 +541,8 @@ impl TlsConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
-    /// 认证类型。
-    #[serde(default)]
+    /// 认证类型。整个小节可以省略（即不认证），写了小节就必须写明类型：
+    /// 漏写时若默认成不认证，填好的用户名密码形同虚设，端口对谁都敞开。
     pub kind: AuthKind,
 
     /// Basic 认证用户名 / SOCKS5 用户名。
@@ -564,6 +564,10 @@ impl AuthConfig {
         match self.kind {
             AuthKind::None => {}
             AuthKind::Basic => match (&self.username, &self.password) {
+                // Basic 凭据在第一个冒号处切分，用户名里带冒号就永远对不上。
+                (Some(u), Some(_)) if u.contains(':') => {
+                    return Err(Error::rule(rule_id, tr("valid.auth_username_colon")));
+                }
                 (Some(u), Some(p)) if !u.is_empty() && !p.is_empty() => {}
                 _ => {
                     return Err(Error::rule(
@@ -579,11 +583,15 @@ impl AuthConfig {
                         tr("valid.auth_token_forward"),
                     ));
                 }
-                if self.token.as_deref().unwrap_or("").is_empty() {
+                let token = self.token.as_deref().unwrap_or("");
+                if token.is_empty() {
                     return Err(Error::rule(
                         rule_id,
                         tr("valid.auth_token_empty"),
                     ));
+                }
+                if !token.bytes().all(is_path_segment_byte) {
+                    return Err(Error::rule(rule_id, tr("valid.auth_token_charset")));
                 }
             }
         }
@@ -691,13 +699,61 @@ fn write_location(file: &Path, path: &Path, default: &Path) -> Result<()> {
          # Where AOProxy keeps its config file, set from the GUI. Delete this file to use the default location.\n\
          {body}"
     );
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(write_err)?;
-    }
-    std::fs::write(file, content).map_err(write_err)
+    write_atomic(file, content.as_bytes())
 }
 
 // ─────────────── 内部辅助 ───────────────
+
+/// 先写临时文件再原子改名：写到一半崩溃也不会留下半截文件。
+///
+/// 目标若是符号链接（dotfiles 仓库里常见），写到它指向的文件上：直接改名会把链接本身
+/// 换成一个普通文件，链接那头从此不再更新。
+fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    let path = resolve_symlink(path);
+    // 临时文件是实现细节，报错一律说用户认得的那个路径。
+    let write_err = |source| Error::ConfigWrite {
+        path: path.clone(),
+        source,
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(write_err)?;
+    }
+    let tmp = tmp_path(&path);
+    write_tmp(&tmp, content, &path)
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .map_err(|e| {
+            // 临时文件里有密码，失败了不能留在那里。
+            let _ = std::fs::remove_file(&tmp);
+            write_err(e)
+        })
+}
+
+/// 跟随符号链接找到真正要写的文件，链接指向的文件还不存在时也认。
+fn resolve_symlink(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        // 不是链接就保持原样：Windows 上 canonicalize 会换成 `\\?\` 开头的写法。
+        let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+        return if is_link { real } else { path.to_owned() };
+    }
+    let mut current = path.to_owned();
+    // 上限只为防链接成环。
+    for _ in 0..16 {
+        let Ok(next) = std::fs::read_link(&current) else {
+            break;
+        };
+        current = match current.parent() {
+            Some(dir) => dir.join(next),
+            None => next,
+        };
+    }
+    current
+}
+
+/// 能不经百分号编码直接写进 URL 路径段的字节（RFC 3986 的 pchar）。
+/// 令牌里若有别的字符，客户端发来的是编码后的样子，永远对不上。
+fn is_path_segment_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@%".contains(&b)
+}
 
 /// 保存用的临时文件：在原文件名后追加 `.tmp`。不用 `with_extension` 替换扩展名，
 /// 否则 `a.toml` 与 `a.conf` 会撞到同一个临时文件上。
@@ -741,8 +797,15 @@ fn write_tmp(tmp: &Path, content: &[u8], original: &Path) -> std::io::Result<()>
     file.sync_all()
 }
 
-fn parse_listen(s: &str) -> std::result::Result<SocketAddr, std::net::AddrParseError> {
-    SocketAddr::from_str(s)
+/// 解析监听地址。`localhost` 按 127.0.0.1 处理；别的主机名不收——
+/// 该监听哪块网卡得由用户写明，不能取决于当时的 DNS。
+pub fn parse_listen(s: &str) -> std::result::Result<SocketAddr, std::net::AddrParseError> {
+    match s.rsplit_once(':') {
+        Some((host, port)) if host.eq_ignore_ascii_case("localhost") => {
+            SocketAddr::from_str(&format!("127.0.0.1:{port}"))
+        }
+        _ => SocketAddr::from_str(s),
+    }
 }
 
 /// [`parse_host_port`] 的逆运算：IPv6 字面量补上方括号，`::1` + 443 → `[::1]:443`。
@@ -766,11 +829,21 @@ pub(crate) fn parse_host_port(s: &str) -> std::result::Result<(&str, u16), ()> {
         let colon = s.rfind(':').ok_or(())?;
         (&s[..colon], &s[colon + 1..])
     };
-    if host.is_empty() {
+    // 不带方括号的主机里不能再有冒号（裸写的 IPv6、多带的 `user:pass@`）；
+    // 斜杠、@ 之类说明整条 URL 被填了进来，当主机名去解析只会得到莫名其妙的 DNS 错误。
+    let bracketed = s.starts_with('[');
+    let bad = |c: char| c.is_whitespace() || c.is_control() || "/@[]?#\\".contains(c);
+    if host.is_empty() || host.contains(bad) || (!bracketed && host.contains(':')) {
         return Err(());
     }
-    let port: u16 = port_str.parse().map_err(|_| ())?;
-    Ok((host, port))
+    // `parse` 认 `+80`，端口不该这么写。
+    if !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    match port_str.parse() {
+        Ok(port) if port != 0 => Ok((host, port)),
+        _ => Err(()),
+    }
 }
 
 #[cfg(test)]
@@ -851,6 +924,134 @@ mod tests {
         let parsed: Config = toml::from_str(&serialized).unwrap();
         assert_eq!(original.rules.len(), parsed.rules.len());
         assert_eq!(original.rules[0].id, parsed.rules[0].id);
+    }
+
+    /// 漏写类型字段不能悄悄变成「不认证」「直连」「正向」。
+    #[test]
+    fn missing_kind_or_mode_is_an_error() {
+        let rule = |body: &str| {
+            toml::from_str::<Config>(&format!(
+                "version = 1\n[[rules]]\nid = \"a\"\nlisten = \"127.0.0.1:1\"\n{body}"
+            ))
+        };
+        assert!(rule("mode = \"forward\"\n").is_ok());
+        assert!(rule("target = \"https://h\"\n").is_err());
+        assert!(rule("mode = \"forward\"\n[rules.auth]\nusername = \"u\"\npassword = \"p\"\n").is_err());
+        assert!(rule("mode = \"forward\"\n[rules.upstream]\naddress = \"h:1\"\n").is_err());
+    }
+
+    /// 新版本的文件要报「版本不支持」，而不是「未知字段」。
+    #[test]
+    fn newer_version_is_reported_before_unknown_fields() {
+        let dir = scratch_dir("version");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "version = 2\n[brand_new]\nx = 1\n").unwrap();
+        assert!(matches!(
+            Config::load(&path),
+            Err(Error::ConfigVersion { found: 2, .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upstream_address_table() {
+        for good in ["h:1", "127.0.0.1:7890", "[::1]:1080"] {
+            assert!(parse_host_port(good).is_ok(), "{good}");
+        }
+        for bad in ["http://127.0.0.1:7890", "u:p@h:1", "::1:1080", "h:0", "h h:1", "h/x:1", "h:", "h:+1", ":1"] {
+            assert!(parse_host_port(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn overlapping_listen_addresses_conflict() {
+        let overlaps = |a: &str, b: &str| {
+            listen_overlaps(parse_listen(a).unwrap(), parse_listen(b).unwrap())
+        };
+        assert!(overlaps("0.0.0.0:80", "127.0.0.1:80"));
+        assert!(overlaps("localhost:80", "127.0.0.1:80"));
+        assert!(overlaps("[::]:80", "[::1]:80"));
+        assert!(!overlaps("127.0.0.1:80", "127.0.0.2:80"));
+        assert!(!overlaps("0.0.0.0:80", "127.0.0.1:81"));
+        assert!(!overlaps("127.0.0.1:0", "127.0.0.1:0"));
+    }
+
+    /// 永远对不上的凭据在保存时就该拒绝。
+    #[test]
+    fn credentials_that_can_never_match_rejected() {
+        let check = |auth: AuthConfig| {
+            let mut r = valid_reverse_rule("ok", 9111);
+            r.auth = auth;
+            r.validate().is_ok()
+        };
+        let token = |t: &str| AuthConfig {
+            kind: AuthKind::Token,
+            token: Some(t.to_owned()),
+            ..Default::default()
+        };
+        assert!(check(token("aZ9-._~=+")));
+        for bad in ["a/b", "a?b", "x y", "tök", "a#b"] {
+            assert!(!check(token(bad)), "{bad}");
+        }
+        assert!(!check(AuthConfig {
+            kind: AuthKind::Basic,
+            username: Some("a:b".to_owned()),
+            password: Some("p".to_owned()),
+            token: None,
+        }));
+    }
+
+    /// 改一条规则时，别处的坏规则不碍事；自己有问题仍然要报。
+    #[test]
+    fn validate_rule_ignores_unrelated_problems() {
+        let mut c = Config::default_empty();
+        c.rules.push(valid_reverse_rule("good", 9120));
+        let mut bad = valid_reverse_rule("bad", 9121);
+        bad.target = None;
+        c.rules.push(bad);
+        assert!(c.validate().is_err());
+        assert!(c.validate_rule("good").is_ok());
+        assert!(c.validate_rule("bad").is_err());
+        c.rules[1] = valid_reverse_rule("bad", 9120);
+        assert!(matches!(c.validate_rule("good"), Err(Error::ListenConflict { .. })));
+    }
+
+    /// 证书不见了只影响它自己那条规则，不该让整份配置都用不了。
+    #[test]
+    fn missing_certificate_is_not_a_validation_error() {
+        let mut c = Config::default_empty();
+        let mut r = valid_reverse_rule("tls", 9122);
+        r.tls = Some(TlsConfig {
+            cert: "/nonexistent/cert.pem".into(),
+            key: "/nonexistent/key.pem".into(),
+        });
+        c.rules.push(r);
+        c.validate().expect("validate 不读盘");
+        assert!(c.verify_tls_pairs().is_err());
+    }
+
+    /// 链接指向的文件还没建出来时，也要写到那头去，链接本身保持原样。
+    #[cfg(unix)]
+    #[test]
+    fn save_through_dangling_symlink() {
+        let dir = scratch_dir("symlink");
+        let link = dir.join("config.toml");
+        std::os::unix::fs::symlink("real.toml", &link).unwrap();
+        Config::example().save(&link).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(dir.join("real.toml").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 改名失败时不能留下含密码的临时文件。
+    #[test]
+    fn failed_save_removes_temporary_file() {
+        let dir = scratch_dir("tmp");
+        let path = dir.join("config.toml");
+        std::fs::create_dir(&path).unwrap(); // 目标是目录，改名必然失败
+        assert!(Config::example().save(&path).is_err());
+        assert!(!dir.join("config.toml.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ── 辅助 ──────────────────────────────────────────────

@@ -4,7 +4,6 @@
 // QTranslator，重启才会变。状态文案的键是 `state.<status>`，和模型给的
 // 状态串同名，省一张映射表。
 //
-// 悬停才露出编辑与删除：列表通常十来条，常驻两个图标会把卡片压得很满。
 import QtQuick 2.15
 import QtQuick.Layouts 1.15
 
@@ -21,11 +20,16 @@ Item {
     property bool   ruleEnabled: true
     property string trafficUp:   ""
     property string trafficDown: ""
+    /// 正开着的连接数与累计连接数。
+    property int    active:      0
     property int    connections: 0
+    /// 启动失败的原因。
+    property string reason:      ""
     property int    errors:      0
 
     signal startRequested()
     signal stopRequested()
+    signal copyRequested()
     signal editRequested()
     signal deleteRequested()
     signal enabledToggled(bool value)
@@ -70,9 +74,15 @@ Item {
                 spacing: theme.gap
 
                 ToggleBox {
+                    id: enabledBox
+                    text: root.t("gui.enabled")
                     checked: root.ruleEnabled
                     // onToggled 只在用户点击时发，属性回写不会触发，不会成环。
-                    onToggled: root.enabledToggled(checked)
+                    // 点击会把上面的绑定冲掉，得重新绑上：操作若没成，勾要回到实际的状态。
+                    onToggled: {
+                        root.enabledToggled(checked)
+                        checked = Qt.binding(function () { return root.ruleEnabled })
+                    }
                 }
 
                 Rectangle {
@@ -134,6 +144,15 @@ Item {
                 }
             }
 
+            Text {
+                visible: root.status === "failed" && root.reason !== ""
+                text: root.reason
+                font.pixelSize: theme.fontSmall
+                color: theme.danger
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                Layout.fillWidth: true
+            }
+
             RowLayout {
                 Layout.fillWidth: true
                 Layout.topMargin: 2
@@ -147,7 +166,7 @@ Item {
                 }
 
                 Text {
-                    text: root.tf("gui.connections", { count: root.connections })
+                    text: root.tf("gui.connections", { active: root.active, total: root.connections })
                     font.pixelSize: theme.fontSmall
                     color: theme.muted
                 }
@@ -161,17 +180,20 @@ Item {
 
                 Item { Layout.fillWidth: true }
 
-                // 悬停才显示，但始终占位：否则卡片里的这一行会随鼠标进出抖一下。
+                ActionButton {
+                    text: root.t("gui.copy_env")
+                    compact: true
+                    onClicked: root.copyRequested()
+                }
+
                 ActionButton {
                     text: root.t("gui.edit")
-                    visible: hover.hovered
                     compact: true
                     onClicked: root.editRequested()
                 }
 
                 ActionButton {
                     text: root.t("gui.delete")
-                    visible: hover.hovered
                     compact: true
                     labelColor: theme.danger
                     onClicked: root.deleteRequested()

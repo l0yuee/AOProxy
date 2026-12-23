@@ -3,18 +3,20 @@
 //! [`Engine`] 持有全部规则的运行状态，提供启动、停止和查询接口。
 //! 每条规则在独立的 tokio 任务中运行，通过 [`CancellationToken`] 优雅停止。
 
-pub mod auth;
-pub mod counter;
-pub mod forward;
-pub mod http_relay;
+// 除监听器（集成测试直接驱动它）外都不对外公开：没人用的代码编译器才看得出来。
+pub(crate) mod auth;
+pub(crate) mod counter;
+pub(crate) mod forward;
+pub(crate) mod http_relay;
 pub mod listener;
-pub mod reverse;
-pub mod tls;
-pub mod upstream;
+pub(crate) mod reverse;
+pub(crate) mod tls;
+pub(crate) mod upstream;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
 use tokio::task::JoinHandle;
@@ -24,12 +26,29 @@ use crate::config::{AppConfig, Config, Rule};
 use crate::error::{Error, Result};
 use crate::status::Stats;
 
+/// 等监听任务退出的上限。正常是瞬间的事，上限只防万一。
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 连接的 TCP 选项：关掉 Nagle；打开保活。
+///
+/// 对端断电、休眠或 NAT 表项过期时不会有 FIN 送来，没有保活的话，空闲的隧道会永远占着
+/// 两个描述符，活跃连接数也再不归零。保活还让 NAT 不至于在模型长时间思考时掐断连接。
+/// 这不是应用层的空闲超时：只要对端还在，安静多久都行。
+fn tune_socket(stream: &tokio::net::TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
+    let _ = stream.set_nodelay(true);
+}
+
 /// 单条规则的运行状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleStatus {
     Stopped,
     Starting,
     Running,
+    /// 启动失败，附面向用户的原因（按失败当时的界面语言）。
     Failed(String),
 }
 
@@ -91,12 +110,17 @@ pub struct Engine {
     /// 此时改动只存在于内存中，[`Engine::persist`] 静默跳过写盘。
     /// GUI 可以换用另一个配置文件（[`Engine::switch_config`]），所以带锁。
     config_path: RwLock<Option<PathBuf>>,
-    /// 串行化写盘。两次保存若交错进行，要么后落盘的是较旧的快照，
-    /// 要么两边同时写同一个临时文件，把内容写花。
-    persist_lock: Mutex<()>,
-    /// 开关改动连同实际启停一起排队，避免前一次停止尚未释放端口就再次启动。
-    /// 使用异步锁：等待监听任务退出时，后续开关操作让出运行时线程。
-    rule_toggle_lock: tokio::sync::Mutex<()>,
+    /// 配置文件上次读入或写出时的内容，`None` 表示当时还没有这个文件。写盘前拿它与
+    /// 磁盘上的比对，发现有人在外面改过就不覆盖。
+    ///
+    /// 这把锁同时让一切配置改动排队：改 `config` 必须先拿到它。锁序是它在前、
+    /// `config` 在后；写盘期间不占 `config`，界面读配置不会被磁盘拖住。
+    disk: Mutex<Option<Vec<u8>>>,
+    /// 改动运行状态的操作（启停、增删改、换配置）逐个进行。交错的话，停止还没释放端口
+    /// 就又启动，会撞上自己的旧监听；或者拿着换掉之前的旧定义启动。
+    /// 用异步锁：等监听任务退出时让出运行时线程。它不可重入，持锁的代码只能调
+    /// `*_locked` 那一组。锁序在 `disk` 之前。
+    op_lock: tokio::sync::Mutex<()>,
 }
 
 impl Engine {
@@ -114,6 +138,7 @@ impl Engine {
     }
 
     fn build(config: Config, config_path: Option<PathBuf>) -> Self {
+        let disk = config_path.as_ref().and_then(|p| std::fs::read(p).ok());
         let mut states = HashMap::new();
         for rule in &config.rules {
             states.insert(rule.id.clone(), RuleState::new());
@@ -122,8 +147,8 @@ impl Engine {
             config: Arc::new(RwLock::new(config)),
             states: Arc::new(RwLock::new(states)),
             config_path: RwLock::new(config_path),
-            persist_lock: Mutex::new(()),
-            rule_toggle_lock: tokio::sync::Mutex::new(()),
+            disk: Mutex::new(disk),
+            op_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -148,6 +173,11 @@ impl Engine {
 
     /// 启动单条规则。若规则已在运行则返回 `Error::AlreadyRunning`。
     pub async fn start_rule(&self, id: &str) -> Result<()> {
+        let _op = self.op_lock.lock().await;
+        self.start_locked(id).await
+    }
+
+    async fn start_locked(&self, id: &str) -> Result<()> {
         let rule = {
             let cfg = self.config.read();
             cfg.rule(id)
@@ -174,13 +204,28 @@ impl Engine {
         let bound = match listener::bind(&rule).await {
             Ok(b) => b,
             Err(e) => {
-                let mut states = self.states.write();
-                if let Some(state) = states.get_mut(id).filter(|s| s.generation == generation) {
-                    state.status = RuleStatus::Failed(e.to_string());
+                let reason = e.localized();
+                log_rule_failed(id, &reason);
+                if let Some(state) = self.states.write().get_mut(id) {
+                    state.status = RuleStatus::Failed(reason);
                 }
                 return Err(e);
             }
         };
+
+        // 端口写 0 时由系统分配，日志里要说实际的那个。在这里记而不是在监听任务里：
+        // 那样它会落在调用方「已启动」之类的日志后面。
+        let addr = bound
+            .local_addr()
+            .map_or_else(|_| rule.listen.clone(), |a| a.to_string());
+        tracing::info!(
+            rule_id = %id,
+            "{}",
+            crate::i18n::tr_args(
+                "log.rule_listening",
+                &[("addr", &addr), ("detail", &rule.detail_str())]
+            )
+        );
 
         // 状态先写成 Running 再 spawn：反过来的话，任务可能抢先结束并写入
         // Stopped/Failed，随后被这里的赋值覆盖回 Running。
@@ -193,9 +238,8 @@ impl Engine {
                     state.cancel = Some(cancel.clone());
                     Arc::clone(&state.stats)
                 }
-                // 绑定端口期间规则被叫停或删掉了：这次启动作废，
-                // 端口随 `bound` 一起释放。
-                None => return Ok(()),
+                // 持着 op_lock，状态条目不会在绑定期间被别人动过。
+                None => return Err(Error::UnknownRule(id.to_owned())),
             }
         };
 
@@ -204,11 +248,7 @@ impl Engine {
         let handle = tokio::spawn(async move {
             let result = listener::serve(bound, rule, stats, cancel).await;
             if let Err(e) = &result {
-                tracing::error!(
-                    rule_id = %rule_id,
-                    "{}",
-                    crate::i18n::tr_args("log.rule_failed", &[("reason", &e.localized())])
-                );
+                log_rule_failed(&rule_id, &e.localized());
             }
 
             let mut states = states.write();
@@ -218,7 +258,7 @@ impl Engine {
             {
                 state.status = match result {
                     Ok(()) => RuleStatus::Stopped,
-                    Err(e) => RuleStatus::Failed(e.to_string()),
+                    Err(e) => RuleStatus::Failed(e.localized()),
                 };
                 state.cancel = None;
                 state.handle = None;
@@ -238,35 +278,46 @@ impl Engine {
         Ok(())
     }
 
-    /// 停止单条规则，等待其任务退出（最多 5 秒）。
-    ///
-    /// 正在绑定端口的启动也一并作废：它绑完会发现代数变了，自行放弃。
+    /// 停止单条规则，等待其任务退出（最多 5 秒）。上次启动失败留下的状态也一并清掉。
     pub async fn stop_rule(&self, id: &str) -> Result<()> {
-        let (cancel, handle) = {
+        let _op = self.op_lock.lock().await;
+        if self.rule_status(id).is_none() {
+            return Err(Error::UnknownRule(id.to_owned()));
+        }
+        self.stop_locked(&[id]).await;
+        Ok(())
+    }
+
+    /// 停止一批规则：先全部叫停，再一起等，免得一条条地等。
+    async fn stop_locked(&self, ids: &[&str]) {
+        let mut handles = Vec::new();
+        {
             let mut states = self.states.write();
-            let state = states
-                .get_mut(id)
-                .ok_or_else(|| Error::UnknownRule(id.to_owned()))?;
-            if matches!(state.status, RuleStatus::Running | RuleStatus::Starting) {
+            for id in ids {
+                let Some(state) = states.get_mut(*id) else {
+                    continue;
+                };
                 // 状态当场改好，而不是等监听任务退出时再回写：下面最多只等 5 秒，
                 // 等不到的话任务会在稍后某个时刻收尾，那时规则也许已被重新启动了。
                 state.generation += 1;
                 state.status = RuleStatus::Stopped;
+                if let Some(token) = state.cancel.take() {
+                    token.cancel();
+                }
+                handles.extend(state.handle.take());
             }
-            (state.cancel.take(), state.handle.take())
-        };
-
-        if let Some(token) = cancel {
-            token.cancel();
         }
-        if let Some(h) = handle {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), h).await;
-        }
-        Ok(())
+        let _ = tokio::time::timeout(STOP_TIMEOUT, async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        })
+        .await;
     }
 
-    /// 启动配置中全部已启用的规则。
+    /// 启动配置中全部已启用的规则，返回没能启动的。本来就在运行的不算失败。
     pub async fn start_all(&self) -> Vec<(String, Error)> {
+        let _op = self.op_lock.lock().await;
         let ids: Vec<String> = self
             .config
             .read()
@@ -277,8 +328,9 @@ impl Engine {
 
         let mut errors = Vec::new();
         for id in ids {
-            if let Err(e) = self.start_rule(&id).await {
-                errors.push((id, e));
+            match self.start_locked(&id).await {
+                Ok(()) | Err(Error::AlreadyRunning { .. }) => {}
+                Err(e) => errors.push((id, e)),
             }
         }
         errors
@@ -286,30 +338,30 @@ impl Engine {
 
     /// 停止全部规则。
     pub async fn stop_all(&self) {
+        let _op = self.op_lock.lock().await;
         let ids: Vec<String> = self.states.read().keys().cloned().collect();
-        for id in ids {
-            let _ = self.stop_rule(&id).await;
-        }
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        self.stop_locked(&ids).await;
     }
 
-    /// 热重载配置：停止已删除的规则，新增规则的状态条目，已有规则继续运行。
-    pub async fn reload(&self, new_config: Config) {
-        let new_ids: HashSet<&str> = new_config.rules.iter().map(|r| r.id.as_str()).collect();
-        let removed: Vec<String> = self
-            .config
+    /// 仍开着的连接数，含规则停止后还在收尾的。
+    pub fn active_connections(&self) -> u64 {
+        self.states
             .read()
-            .rules
-            .iter()
-            .filter(|r| !new_ids.contains(r.id.as_str()))
-            .map(|r| r.id.clone())
-            .collect();
+            .values()
+            .map(|s| s.stats.snapshot().active.max(0) as u64)
+            .sum()
+    }
 
-        for id in &removed {
-            let _ = self.stop_rule(id).await;
-        }
-        self.replace_config(new_config);
-
-        tracing::info!("{}", crate::i18n::tr("log.reload"));
+    /// 等仍在传输的连接收尾，最多等 `limit`。退出进程之前、[`Self::stop_all`] 之后调用，
+    /// 否则正在流式返回的响应会随进程一起断掉。
+    pub async fn drain(&self, limit: Duration) {
+        let _ = tokio::time::timeout(limit, async {
+            while self.active_connections() > 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
     }
 
     /// 换用另一个配置文件：`config` 是 `path` 里的内容，此后的改动都写到 `path`。
@@ -319,6 +371,7 @@ impl Engine {
     /// 两个文件里可能是完全不同的两条规则，不能拿旧的定义接着跑。新文件的应用设置
     /// （语言、日志）即时生效。不写盘：`path` 里本来就是这份内容。
     pub async fn switch_config(&self, config: Config, path: PathBuf) {
+        let _op = self.op_lock.lock().await;
         let changed: Vec<String> = self
             .config
             .read()
@@ -328,16 +381,15 @@ impl Engine {
             .map(|r| r.id.clone())
             .collect();
 
-        for id in &changed {
-            let _ = self.stop_rule(id).await;
-        }
-        apply_app_settings(&config.app);
-        {
-            // 与 persist 互斥：别让一次正在进行的保存把旧配置写进新文件。
-            let _persist = self.persist_lock.lock();
-            *self.config_path.write() = Some(path);
-            self.replace_config(config);
-        }
+        let changed: Vec<&str> = changed.iter().map(String::as_str).collect();
+        self.stop_locked(&changed).await;
+        config.app.apply();
+
+        // 拿着这把锁换：别让一次正在进行的保存把旧配置写进新文件。
+        let mut disk = self.disk.lock();
+        *disk = std::fs::read(&path).ok();
+        *self.config_path.write() = Some(path);
+        self.replace_config(config);
     }
 
     /// 换上新配置，状态表随之对齐：摘掉已不存在的规则，给新来的补条目。
@@ -365,101 +417,119 @@ impl Engine {
             .count()
     }
 
-    /// 把当前配置写回磁盘。未关联配置文件时静默成功。
+    /// 改配置的唯一途径：在副本上改，写盘成功之后才换上内存里的那份。
     ///
-    /// 快照在写盘锁里取：多次保存排着队进行，最后落盘的一定是最新的配置。
-    pub fn persist(&self) -> Result<()> {
-        let _guard = self.persist_lock.lock();
-        let Some(path) = self.config_path() else {
-            return Ok(());
-        };
-        let cfg = self.config.read().clone();
-        cfg.save(&path)
-    }
-
-    /// 新增规则，或按 ID 覆盖已有规则，随后落盘。
-    ///
-    /// 校验在配置副本上做：`Config::validate` 检查的是重复 ID 与端口冲突这类
-    /// 跨规则约束，必须连同其余规则一起看，单独校验这一条查不出来。副本通过
-    /// 校验后才写回内存，非法规则不会留下痕迹。
-    ///
-    /// 覆盖正在运行的规则时先停掉旧实例，否则改了监听端口的新实例会撞在
-    /// 旧实例上；改完若原先在跑且仍处启用态，自动重新启动。
-    pub async fn upsert_rule(&self, rule: Rule) -> Result<()> {
-        let id = rule.id.clone();
-        let enabled = rule.enabled;
-
+    /// 反过来（先改内存再写盘）的话，写盘失败会留下界面上看得见、文件里却没有的改动，
+    /// 重启就没了。
+    fn commit(&self, edit: impl FnOnce(&mut Config) -> Result<()>) -> Result<()> {
+        let mut disk = self.disk.lock();
         let mut draft = self.config.read().clone();
-        draft.put_rule(rule.clone());
-        draft.validate()?;
-
-        let was_running = self.rule_status(&id) == Some(RuleStatus::Running);
-        if was_running {
-            let _ = self.stop_rule(&id).await;
-        }
-
-        // 等旧实例退出的这段时间里，别处可能改过配置（比如切换了另一条规则的开关）。
-        // 在最新的配置上再套一次这条改动，而不是把开头那份副本整个写回去——
-        // 那会把别人的改动悄悄覆盖掉。
-        {
-            let mut config = self.config.write();
-            let mut latest = config.clone();
-            latest.put_rule(rule);
-            latest.validate()?;
-            *config = latest;
-        }
-        self.states
-            .write()
-            .entry(id.clone())
-            .or_insert_with(RuleState::new);
-        self.persist()?;
-
-        if was_running && enabled {
-            self.start_rule(&id).await?;
-        }
+        edit(&mut draft)?;
+        self.save(&mut disk, &draft)?;
+        *self.config.write() = draft;
         Ok(())
     }
 
-    /// 删除规则：先停止，再从配置与状态表摘除，随后落盘。
-    pub async fn remove_rule(&self, id: &str) -> Result<()> {
-        if self.config.read().rule(id).is_none() {
-            return Err(Error::UnknownRule(id.to_owned()));
+    /// 写盘。未关联配置文件时静默成功；`disk` 是持锁拿到的上次文件内容。
+    ///
+    /// 文件若在外面被改过就拒绝：照写的话，用户手工加的规则会悄无声息地消失。
+    fn save(&self, disk: &mut Option<Vec<u8>>, config: &Config) -> Result<()> {
+        let Some(path) = self.config_path() else {
+            return Ok(());
+        };
+        let content = config.to_file_content()?.into_bytes();
+        if let Ok(current) = std::fs::read(&path) {
+            if disk.as_ref() != Some(&current) && current != content {
+                return Err(Error::ConfigChangedOnDisk(path));
+            }
         }
-        let _ = self.stop_rule(id).await;
-        self.config.write().rules.retain(|r| r.id != id);
+        config.save(&path)?;
+        *disk = Some(content);
+        Ok(())
+    }
+
+    /// 新增规则，或按 ID 覆盖已有规则，并落盘。
+    ///
+    /// 返回 `Err` 表示没有存下，配置与运行状态都原样未动；`Ok(Some(e))` 表示已经存下，
+    /// 但随后启动失败。
+    ///
+    /// 存下之后让运行状态跟上：
+    /// - 新启用的（含新建时就勾了启用）启动，刚停用的停止；
+    /// - 正在运行的换成新定义重启，手动启动、并未启用的也一样；只改了名称的不重启；
+    /// - 上次启动失败的，若仍启用就用新定义再试；
+    /// - 启用着却被手动停下的，保持停止。
+    pub async fn upsert_rule(&self, rule: Rule) -> Result<Option<Error>> {
+        let _op = self.op_lock.lock().await;
+        let id = rule.id.clone();
+        let new = rule.clone();
+        let old = self.config.read().rule(&id).cloned();
+
+        self.commit(|draft| {
+            draft.put_rule(rule);
+            draft.validate_rule(&id)
+        })?;
+        let status = self
+            .states
+            .write()
+            .entry(id.clone())
+            .or_insert_with(RuleState::new)
+            .status
+            .clone();
+
+        let was_enabled = old.as_ref().is_some_and(|r| r.enabled);
+        let start = match status {
+            RuleStatus::Running | RuleStatus::Starting => {
+                let disabled_now = was_enabled && !new.enabled;
+                if !disabled_now && old.is_some_and(|r| r.same_service(&new)) {
+                    return Ok(None);
+                }
+                !disabled_now
+            }
+            RuleStatus::Failed(_) => new.enabled,
+            RuleStatus::Stopped => new.enabled && !was_enabled,
+        };
+        self.stop_locked(&[&id]).await;
+        if start {
+            return Ok(self.start_locked(&id).await.err());
+        }
+        Ok(None)
+    }
+
+    /// 删除规则：从配置里摘除并落盘，然后停止。没能落盘时规则原样保留、继续运行。
+    pub async fn remove_rule(&self, id: &str) -> Result<()> {
+        let _op = self.op_lock.lock().await;
+        self.commit(|draft| {
+            if draft.rule(id).is_none() {
+                return Err(Error::UnknownRule(id.to_owned()));
+            }
+            draft.rules.retain(|r| r.id != id);
+            Ok(())
+        })?;
+        self.stop_locked(&[id]).await;
         self.states.write().remove(id);
-        self.persist()
+        Ok(())
     }
 
     /// 切换规则的启用开关：置为启用则启动，置为停用则停止，两者都落盘。
     /// 保存失败时保持原有开关与运行状态；启动失败则保留启用配置，并报告 Failed。
     pub async fn set_rule_enabled(&self, id: &str, enabled: bool) -> Result<()> {
-        let _toggle = self.rule_toggle_lock.lock().await;
-        {
-            // 写盘成功后才发布新开关。否则保存失败会直接返回，留下配置显示已停用、
-            // 监听却仍然运行（或者相反）的状态。与 persist/switch_config 使用同一把
-            // 锁，并在保存期间保留配置写锁，避免覆盖并发修改或写入错误的配置文件。
-            let _persist = self.persist_lock.lock();
-            let mut cfg = self.config.write();
-            let mut draft = cfg.clone();
-            let rule = draft
+        let _op = self.op_lock.lock().await;
+        self.commit(|draft| {
+            draft
                 .rule_mut(id)
-                .ok_or_else(|| Error::UnknownRule(id.to_owned()))?;
-            rule.enabled = enabled;
-            if let Some(path) = self.config_path() {
-                draft.save(&path)?;
-            }
-            *cfg = draft;
-        }
+                .ok_or_else(|| Error::UnknownRule(id.to_owned()))?
+                .enabled = enabled;
+            Ok(())
+        })?;
 
-        if enabled {
-            // 已在运行时 start_rule 会返回 AlreadyRunning，这不算切换失败。
-            match self.start_rule(id).await {
-                Ok(()) | Err(Error::AlreadyRunning { .. }) => Ok(()),
-                Err(e) => Err(e),
-            }
-        } else {
-            self.stop_rule(id).await
+        if !enabled {
+            self.stop_locked(&[id]).await;
+            return Ok(());
+        }
+        // 已在运行时会返回 AlreadyRunning，这不算切换失败。
+        match self.start_locked(id).await {
+            Err(Error::AlreadyRunning { .. }) => Ok(()),
+            other => other,
         }
     }
 
@@ -468,17 +538,21 @@ impl Engine {
     /// 副作用先于写盘生效：即便写盘失败，界面语言与日志行为也已跟上用户的选择，
     /// 调用方拿到的错误只关乎持久化。
     pub fn update_app_config(&self, app: AppConfig) -> Result<()> {
-        apply_app_settings(&app);
+        app.apply();
+        let mut disk = self.disk.lock();
         self.config.write().app = app;
-        self.persist()
+        let config = self.config();
+        self.save(&mut disk, &config)
     }
 }
 
-/// 把应用设置里即时生效的几项（界面语言、日志开关与级别）应用到本进程。
-fn apply_app_settings(app: &AppConfig) {
-    crate::i18n::set_language(app.effective_language());
-    crate::log::set_logging_enabled(app.logging_enabled);
-    crate::log::set_level(app.log_level);
+/// 启动失败一律在这里记日志，不指望调用方：界面的提示条一次只显示一条，且转眼就没。
+fn log_rule_failed(id: &str, reason: &str) {
+    tracing::error!(
+        rule_id = %id,
+        "{}",
+        crate::i18n::tr_args("log.rule_failed", &[("reason", reason)])
+    );
 }
 
 #[cfg(test)]
@@ -486,7 +560,7 @@ mod tests {
     use super::*;
     use crate::config::{AuthConfig, Mode, Upstream};
 
-    /// 用 [`Engine::new`] 构造的引擎 `config_path` 为 `None`，`persist()` 静默成功，
+    /// 用 [`Engine::new`] 构造的引擎 `config_path` 为 `None`，保存静默成功，
     /// 所以下面这些用例不碰磁盘，也不需要临时目录。
     fn engine() -> Engine {
         Engine::new(Config::default_empty())
@@ -496,7 +570,7 @@ mod tests {
         Rule {
             id: id.to_owned(),
             name: String::new(),
-            enabled: true,
+            enabled: false,
             mode: Mode::Reverse,
             listen: format!("127.0.0.1:{port}"),
             target: Some("https://api.anthropic.com".to_owned()),
@@ -687,7 +761,8 @@ mod tests {
     #[tokio::test]
     async fn disabling_rule_when_save_fails_preserves_enabled_running_rule() {
         let (blocker, path) = unwritable_config_path();
-        let r = rule("a", free_port());
+        let mut r = rule("a", free_port());
+        r.enabled = true;
         let address = r.listen.clone();
         let mut config = Config::default_empty();
         config.rules.push(r);
@@ -727,22 +802,143 @@ mod tests {
         std::fs::remove_file(blocker).unwrap();
     }
 
-    // ── reload ─────────────────────────────────────────────
-
-    /// 热重载：消失的规则连状态条目一起摘掉，新来的补上条目。
+    /// 保存失败时，编辑与删除都不得留下痕迹：旧规则还在配置里，也还在跑。
     #[tokio::test]
-    async fn reload_drops_removed_and_adds_new_states() {
+    async fn failed_save_leaves_running_rule_alone() {
+        let (blocker, path) = unwritable_config_path();
+        let r = rule("a", free_port());
+        let mut config = Config::default_empty();
+        config.rules.push(r.clone());
+        let e = Engine::with_config_path(config, path);
+        e.start_rule("a").await.unwrap();
+
+        assert!(e.upsert_rule(rule("a", free_port())).await.is_err());
+        assert!(e.remove_rule("a").await.is_err());
+        assert_eq!(e.config().rule("a"), Some(&r));
+        assert_eq!(e.rule_status("a"), Some(RuleStatus::Running));
+        assert!(tokio::net::TcpStream::connect(&r.listen).await.is_ok());
+
+        e.stop_all().await;
+        std::fs::remove_file(blocker).unwrap();
+    }
+
+    /// 文件在外面被改过就不覆盖；重新载入之后恢复正常。
+    #[tokio::test]
+    async fn external_edit_is_not_overwritten() {
+        let path = std::env::temp_dir().join(format!(
+            "aoproxy_external_{}_{}.toml",
+            std::process::id(),
+            free_port()
+        ));
+        let mut config = Config::default_empty();
+        config.rules.push(rule("a", 9370));
+        config.save(&path).unwrap();
+        let e = Engine::with_config_path(config.clone(), &path);
+        e.set_rule_enabled("a", false).await.unwrap(); // 自己写的不算外部改动
+        e.set_rule_enabled("a", false).await.unwrap();
+
+        config.rules.push(rule("by_hand", 9371));
+        config.save(&path).unwrap();
+        assert!(matches!(
+            e.upsert_rule(rule("b", 9372)).await,
+            Err(Error::ConfigChangedOnDisk(_))
+        ));
+        assert!(e.config().rule("b").is_none());
+        assert!(Config::load(&path).unwrap().rule("by_hand").is_some());
+
+        e.switch_config(Config::load(&path).unwrap(), path.clone()).await;
+        e.upsert_rule(rule("b", 9372)).await.unwrap();
+        assert_eq!(Config::load(&path).unwrap().rules.len(), 3);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // ── 编辑规则后的运行状态 ─────────────────────────────────
+
+    #[tokio::test]
+    async fn saving_an_enabled_rule_starts_it() {
         let e = engine();
-        e.upsert_rule(rule("a", 9350)).await.unwrap();
+        let mut r = rule("a", free_port());
+        r.enabled = true;
+        assert!(e.upsert_rule(r.clone()).await.unwrap().is_none());
+        assert_eq!(e.rule_status("a"), Some(RuleStatus::Running));
 
-        let mut next = Config::default_empty();
-        next.rules.push(rule("b", 9351));
-        e.reload(next).await;
+        // 手动停下之后再编辑，不替用户重新启动。
+        e.stop_rule("a").await.unwrap();
+        r.listen = format!("127.0.0.1:{}", free_port());
+        e.upsert_rule(r.clone()).await.unwrap();
+        assert_eq!(e.rule_status("a"), Some(RuleStatus::Stopped));
 
-        assert_eq!(e.rule_status("a"), None, "已删除规则的状态条目应当摘掉");
-        assert_eq!(e.rule_status("b"), Some(RuleStatus::Stopped));
-        assert_eq!(e.config().rules[0].id, "b");
-        assert_eq!(e.all_statuses().len(), 1);
+        e.start_rule("a").await.unwrap();
+        r.enabled = false;
+        e.upsert_rule(r).await.unwrap();
+        assert_eq!(e.rule_status("a"), Some(RuleStatus::Stopped));
+    }
+
+    /// 手动启动、并未启用的规则，改了定义就重启，不能一改就停在那里；
+    /// 只改名称连重启都不必。
+    #[tokio::test]
+    async fn editing_a_manually_started_rule_keeps_it_running() {
+        let e = engine();
+        let mut r = rule("a", free_port());
+        e.upsert_rule(r.clone()).await.unwrap();
+        e.start_rule("a").await.unwrap();
+        let generation = || e.states.read()["a"].generation;
+        let before = generation();
+
+        r.name = "renamed".to_owned();
+        e.upsert_rule(r.clone()).await.unwrap();
+        assert_eq!(generation(), before, "只改名称不该重启");
+
+        r.listen = format!("127.0.0.1:{}", free_port());
+        e.upsert_rule(r.clone()).await.unwrap();
+        assert_eq!(e.rule_status("a"), Some(RuleStatus::Running));
+        assert!(tokio::net::TcpStream::connect(&r.listen).await.is_ok());
+        e.stop_all().await;
+    }
+
+    /// 端口被占导致启动失败，换个端口保存即可恢复；停止或停用则清掉失败状态。
+    #[tokio::test]
+    async fn failed_status_does_not_stick() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut r = rule("a", occupied.local_addr().unwrap().port());
+        r.enabled = true;
+        let e = engine();
+        assert!(matches!(
+            e.upsert_rule(r.clone()).await,
+            Ok(Some(Error::Bind { .. }))
+        ));
+        assert!(matches!(e.rule_status("a"), Some(RuleStatus::Failed(_))));
+        e.stop_all().await;
+        assert_eq!(e.rule_status("a"), Some(RuleStatus::Stopped));
+
+        assert_eq!(e.start_all().await.len(), 1);
+        r.listen = format!("127.0.0.1:{}", free_port());
+        assert!(e.upsert_rule(r).await.unwrap().is_none());
+        assert_eq!(e.rule_status("a"), Some(RuleStatus::Running));
+
+        // 已在运行的不算启动失败。
+        assert!(e.start_all().await.is_empty());
+        e.stop_all().await;
+    }
+
+    /// 界面上连点「停止」「启动」：后一个要等前一个释放端口。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_stop_and_start_do_not_collide() {
+        let e = Arc::new(engine());
+        e.upsert_rule(rule("a", free_port())).await.unwrap();
+        for _ in 0..50 {
+            let _ = e.start_rule("a").await;
+            let (stop, start) = (Arc::clone(&e), Arc::clone(&e));
+            let stop = tokio::spawn(async move { stop.stop_rule("a").await });
+            let start = tokio::spawn(async move { start.start_rule("a").await });
+            stop.await.unwrap().unwrap();
+            let started = start.await.unwrap();
+            assert!(
+                matches!(started, Ok(()) | Err(Error::AlreadyRunning { .. })),
+                "{started:?}"
+            );
+        }
+        e.stop_all().await;
     }
 
     // ── 启停 ───────────────────────────────────────────────
@@ -811,14 +1007,5 @@ mod tests {
 
         e.stop_all().await;
         let _ = std::fs::remove_file(&path);
-    }
-
-    // ── persist ────────────────────────────────────────────
-
-    #[test]
-    fn persist_without_config_path_is_a_no_op() {
-        let e = engine();
-        assert!(e.config_path().is_none());
-        e.persist().expect("无关联文件时应静默成功");
     }
 }

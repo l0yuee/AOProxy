@@ -58,6 +58,11 @@ pub mod qobject {
         /// 清空日志缓冲和模型数据。
         #[qinvokable]
         fn clear(self: Pin<&mut LogModel>);
+
+        /// 全部日志的纯文本，一条一行，供复制。
+        #[qinvokable]
+        #[cxx_name = "plainText"]
+        fn plain_text(self: &LogModel) -> QString;
     }
 
     // ── QAbstractListModel 虚函数重写 ──
@@ -76,15 +81,23 @@ pub mod qobject {
         fn role_names(self: &LogModel) -> QHash_i32_QByteArray;
     }
 
-    // ── 从基类继承的模型重置通知 ──
+    // ── 从基类继承的增删行通知 ──
     unsafe extern "RustQt" {
         #[inherit]
-        #[cxx_name = "beginResetModel"]
-        fn begin_reset_model(self: Pin<&mut LogModel>);
+        #[cxx_name = "beginInsertRows"]
+        fn begin_insert_rows(self: Pin<&mut LogModel>, parent: &QModelIndex, first: i32, last: i32);
 
         #[inherit]
-        #[cxx_name = "endResetModel"]
-        fn end_reset_model(self: Pin<&mut LogModel>);
+        #[cxx_name = "endInsertRows"]
+        fn end_insert_rows(self: Pin<&mut LogModel>);
+
+        #[inherit]
+        #[cxx_name = "beginRemoveRows"]
+        fn begin_remove_rows(self: Pin<&mut LogModel>, parent: &QModelIndex, first: i32, last: i32);
+
+        #[inherit]
+        #[cxx_name = "endRemoveRows"]
+        fn end_remove_rows(self: Pin<&mut LogModel>);
     }
 
     impl cxx_qt::Constructor<()> for LogModel {}
@@ -94,8 +107,8 @@ pub mod qobject {
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QVariant};
 
-/// 日志突发时的合并窗口。`refresh` 是整表重置，一条日志刷一次会让列表
-/// 在高流量下疯狂重绘；攒一小会儿再刷，界面上看不出延迟。
+/// 日志突发时的合并窗口。一条日志刷一次会让列表在高流量下疯狂重绘；
+/// 攒一小会儿再刷，界面上看不出延迟。
 const COALESCE: std::time::Duration = std::time::Duration::from_millis(80);
 
 /// `Constructor<()>` 由 `Initialize` 的 blanket impl 提供，所以必须实现它。
@@ -134,26 +147,57 @@ mod role {
 }
 
 impl qobject::LogModel {
+    /// 只增删有变化的行：去掉已被缓冲挤掉的，接上新来的。整表重置的话列表每次都跳回顶部，
+    /// 日志一多就没法往上翻着看。
     fn refresh(mut self: Pin<&mut Self>) {
-        let snapshot = self
+        let mut snapshot = self
             .as_ref()
             .buffer
             .as_ref()
             .map(|b| b.snapshot())
             .unwrap_or_default();
+        let parent = QModelIndex::default();
 
-        self.as_mut().begin_reset_model();
-        self.as_mut().rust_mut().entries = snapshot;
-        self.as_mut().end_reset_model();
+        let entries = &self.as_ref().entries;
+        let known = entries.last().map_or(0, |e| e.seq + 1);
+        let stale = match snapshot.first() {
+            Some(first) => entries.partition_point(|e| e.seq < first.seq),
+            None => entries.len(),
+        };
+        if stale > 0 {
+            self.as_mut().begin_remove_rows(&parent, 0, stale as i32 - 1);
+            self.as_mut().rust_mut().entries.drain(..stale);
+            self.as_mut().end_remove_rows();
+        }
+
+        let fresh = snapshot.split_off(snapshot.partition_point(|e| e.seq < known));
+        if !fresh.is_empty() {
+            let first = self.as_ref().entries.len() as i32;
+            let last = first + fresh.len() as i32 - 1;
+            self.as_mut().begin_insert_rows(&parent, first, last);
+            self.as_mut().rust_mut().entries.extend(fresh);
+            self.as_mut().end_insert_rows();
+        }
     }
 
-    fn clear(mut self: Pin<&mut Self>) {
+    fn clear(self: Pin<&mut Self>) {
         if let Some(buf) = &self.as_ref().buffer {
             buf.clear();
         }
-        self.as_mut().begin_reset_model();
-        self.as_mut().rust_mut().entries.clear();
-        self.as_mut().end_reset_model();
+        self.refresh();
+    }
+
+    fn plain_text(&self) -> QString {
+        let mut out = String::new();
+        for e in &self.rust().entries {
+            out.push_str(&format!("{} {:<5} ", e.timestamp, e.level.label()));
+            if let Some(id) = &e.rule_id {
+                out.push_str(&format!("[{id}] "));
+            }
+            out.push_str(&e.message);
+            out.push('\n');
+        }
+        QString::from(out.as_str())
     }
 }
 

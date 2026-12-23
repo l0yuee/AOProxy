@@ -9,9 +9,12 @@
 //! 凭据比较一律走 [`ct_eq`]，避免因提前返回泄漏前缀长度。
 //! 任何情况下都不把用户名、密码或令牌写进日志。
 
+use std::net::SocketAddr;
+
 use base64::Engine as _;
 
-use crate::config::{AuthConfig, AuthKind};
+use crate::config::{AuthConfig, AuthKind, Rule};
+use crate::status::Stats;
 
 /// 认证结论。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,14 +34,14 @@ impl Outcome {
     }
 }
 
-/// 该规则是否需要对入站连接做认证。
-pub fn required(cfg: &AuthConfig) -> bool {
-    cfg.kind != AuthKind::None
-}
-
-/// 正向模式是否要求 Basic 认证。
-pub fn basic_required(cfg: &AuthConfig) -> bool {
-    cfg.kind == AuthKind::Basic
+/// 记一次认证失败：计数并写日志。凭据本身绝不写。
+pub fn record_failure(rule: &Rule, stats: &Stats, peer_addr: SocketAddr) {
+    stats.auth_fail();
+    tracing::warn!(
+        rule_id = %rule.id,
+        "{}",
+        crate::i18n::tr_args("log.auth_failed", &[("peer", &peer_addr.to_string())])
+    );
 }
 
 /// 校验 HTTP 代理的 `Proxy-Authorization` 头。

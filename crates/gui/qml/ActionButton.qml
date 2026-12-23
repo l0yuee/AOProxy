@@ -36,6 +36,9 @@ Button {
     topPadding: 0
     bottomPadding: 0
     hoverEnabled: true
+    // Basic 样式的按钮只认空格；对话框里 Tab 到按钮上按回车也该生效。
+    Keys.onReturnPressed: click()
+    Keys.onEnterPressed: click()
     font.pixelSize: compact ? theme.fontSmall : theme.fontBody
 
     background: Rectangle {
@@ -47,8 +50,10 @@ Button {
                : (root.down ? theme.border
                             : root.hovered ? theme.raised
                                            : "transparent")
-        border.width: root.filled ? 0 : 1
-        border.color: theme.borderStrong
+        // 键盘走到这里时要看得出来；鼠标点击不显示焦点框。
+        border.width: root.visualFocus ? 2 : root.filled ? 0 : 1
+        border.color: !root.visualFocus ? theme.borderStrong
+                      : root.filled ? theme.onFill : theme.accent
         opacity: root.enabled ? 1.0 : theme.disabledOpacity
     }
 

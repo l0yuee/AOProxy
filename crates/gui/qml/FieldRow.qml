@@ -14,6 +14,8 @@ ColumnLayout {
     property string label: ""
     /// 灰色小字说明，空串则整行不占高度。
     property string hint: ""
+    /// 说明需要引起注意时（如对外监听却没设认证）换个颜色。
+    property color hintColor: theme.muted
     /// 中文标签四五个字就到头，英文的 "Upstream username" 要宽一些；
     /// 字号调大之后 104 会把英文挤成两行。
     property int labelWidth: 124
@@ -53,7 +55,7 @@ ColumnLayout {
     Text {
         visible: root.hint !== ""
         text: root.hint
-        color: root.theme.muted
+        color: root.hintColor
         font.pixelSize: root.theme.fontSmall
         wrapMode: Text.WordWrap
         Layout.leftMargin: root.labelWidth + root.theme.gap

@@ -9,6 +9,23 @@ TextField {
 
     Theme { id: theme }
 
+    // 表单比窗口高时，Tab 到视野之外的输入框要跟着滚过去。
+    onActiveFocusChanged: {
+        if (!activeFocus)
+            return
+        for (var p = parent; p; p = p.parent) {
+            if (p.contentY === undefined || p.contentHeight === undefined)
+                continue
+            var y = mapToItem(p.contentItem, 0, 0).y
+            var margin = 12
+            if (y - margin < p.contentY)
+                p.contentY = Math.max(0, y - margin)
+            else if (y + height + margin > p.contentY + p.height)
+                p.contentY = Math.min(p.contentHeight - p.height, y + height + margin - p.height)
+            return
+        }
+    }
+
     implicitHeight: theme.controlHeight
     leftPadding: 10
     rightPadding: 10

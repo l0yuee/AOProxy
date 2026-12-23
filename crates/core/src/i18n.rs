@@ -3,7 +3,7 @@
 //! 词条存放在 `assets/i18n/*.toml`，编译期嵌入二进制，运行期不读外部文件。
 //! TOML 用嵌套表书写，加载时展平为 `"err.config_read"` 这样的点分键。
 //!
-//! 当前语言是进程级全局状态：CLI 启动时按配置设定一次，GUI 在用户切换语言时更新，
+//! 当前语言是进程级全局状态：CLI 启动时按系统语言设定一次，GUI 在用户切换语言时更新，
 //! 使得日志与错误提示随界面语言即时改变，无需层层传递语言参数。
 
 use std::collections::HashMap;
@@ -130,11 +130,6 @@ pub fn tr_in(lang: Language, key: &str) -> &'static str {
 /// 未被 `args` 覆盖的占位符原样保留，便于在界面上看出缺了哪个参数。
 pub fn tr_args(key: &str, args: &[(&str, &str)]) -> String {
     interpolate(tr(key), args)
-}
-
-/// [`tr_args`]的指定语言版本。
-pub fn tr_args_in(lang: Language, key: &str, args: &[(&str, &str)]) -> String {
-    interpolate(tr_in(lang, key), args)
 }
 
 fn interpolate(template: &str, args: &[(&str, &str)]) -> String {

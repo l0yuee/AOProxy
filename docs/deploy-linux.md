@@ -14,7 +14,9 @@
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
+sudo apt install build-essential git
 
+git clone https://github.com/l0yuee/AOProxy.git aoproxy
 cd aoproxy
 cargo build --release -p aoproxy
 ```
@@ -29,7 +31,7 @@ cargo build --release -p aoproxy --target x86_64-unknown-linux-gnu
 scp target/x86_64-unknown-linux-gnu/release/aoproxy user@server:/tmp/
 ```
 
-产物是 `target/release/aoproxy`，除 glibc 外没有运行时依赖。
+产物是 `target/release/aoproxy`，除 glibc 外没有运行时依赖。在本机构建的，本机的 glibc 不能比服务器的新。
 
 ---
 
@@ -59,7 +61,7 @@ sudo chmod 0600 /etc/aoproxy/config.toml
 服务用户的默认配置路径（`~/.config/aoproxy/config.toml`）在 `--no-create-home` 下不存在，
 所以每条命令都要显式带 `-c`。
 
-`config init` 生成的是示例配置（两条反向规则），按下一节改成服务器端要的规则，改完校验：
+`config init` 生成的是示例配置（两条反向规则），按下一节改成服务器端要的规则，再按第 5 节放好证书，然后校验（证书还没放好时会报读取失败）：
 
 ```bash
 sudo -u aoproxy aoproxy config check -c /etc/aoproxy/config.toml
@@ -133,8 +135,10 @@ Group=aoproxy
 ExecStart=/usr/local/bin/aoproxy run -c /etc/aoproxy/config.toml
 Restart=on-failure
 RestartSec=3
-# SIGTERM 会走优雅停机：先停掉全部规则、等监听端口释放，再退出。
+# SIGTERM 会走优雅停机：停止监听，最多等 10 秒让正在传输的响应收尾，再退出。
 TimeoutStopSec=15
+# 每条代理连接占两个描述符，默认的 1024 很容易用完。
+LimitNOFILE=65536
 
 # ── 加固 ──
 NoNewPrivileges=yes
@@ -145,6 +149,13 @@ ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+UMask=0077
 RestrictNamespaces=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
@@ -175,9 +186,11 @@ systemctl status aoproxy
 
 ```
 INFO  AOProxy 0.1.0
-INFO  配置文件: /etc/aoproxy/config.toml
-INFO  [gateway] 监听 0.0.0.0:8443 · 正向
+INFO  config file: /etc/aoproxy/config.toml
+INFO  [gateway] listening on 0.0.0.0:8443 · forward · TLS · …
 ```
+
+日志语言跟随环境，systemd 下一般是英文；要中文就在单元里加 `Environment=LANG=zh_CN.UTF-8`。
 
 改了配置文件后重启生效（不支持在线重载）：
 
@@ -269,8 +282,8 @@ sudo ufw allow from 203.0.113.0/24 to any port 8443 proto tcp
 # 跟踪
 journalctl -u aoproxy -f
 
-# 今天的错误
-journalctl -u aoproxy --since today -p err
+# 今天的警告与错误（日志没有带 journald 的优先级，-p err 筛不出来，只能按文字找）
+journalctl -u aoproxy --since today | grep -E " (WARN|ERROR) "
 
 # 最近 200 行
 journalctl -u aoproxy -n 200
@@ -319,7 +332,7 @@ sudo systemctl start aoproxy
 | 启动即报证书读取失败 | 私钥属主/权限不对。见第 5 节，别直接指向 `/etc/letsencrypt/live` |
 | 报「没有私钥」 | 私钥文件里没有 PEM 格式的私钥。PKCS#8、RSA 与 EC（`BEGIN EC PRIVATE KEY`）格式都支持，加密过的私钥不支持 |
 | 启动即报证书与私钥不匹配 | `cert` 和 `key` 来自不同签发批次，重新复制同一批 |
-| 客户端连上就断 | 认证失败。journal 里有 `<IP>:<端口> 认证失败`，核对本机端 upstream 的用户名密码 |
+| 客户端连上就断 | 认证失败。journal 里有该 `<IP>:<端口>` 的认证失败记录，核对本机端 upstream 的用户名密码 |
 | 客户端超时、服务端无日志 | 流量没到进程。检查防火墙与云厂商安全组 |
 | `systemctl status` 显示 `code=exited, status=1` | 配置校验没过，或一条规则都没能启动（端口被占、证书读不了、没有启用的规则）。`journalctl -u aoproxy -n 20` 看具体那一条 |
 | 服务反复重启 | `Restart=on-failure` 在掩盖一个必然失败。先 `systemctl stop`，再用服务用户身份前台跑一次 |

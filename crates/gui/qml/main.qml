@@ -268,38 +268,46 @@ ApplicationWindow {
                 Repeater {
                     model: [root.t("gui.rules"), root.t("gui.logs"), root.t("gui.settings")]
 
-                    Item {
+                    // 用按钮而不是自己拼点击区：Tab 能走到、空格能按、读屏能念。
+                    AbstractButton {
+                        id: tabButton
                         required property int index
                         required property string modelData
 
                         readonly property bool current: root.tab === index
 
+                        text: modelData
                         width: label.implicitWidth + 36
                         height: parent.height
+                        hoverEnabled: true
+                        onClicked: root.tab = index
 
-                        Text {
+                        contentItem: Text {
                             id: label
-                            anchors.centerIn: parent
-                            text: parent.modelData
+                            text: tabButton.text
                             font.pixelSize: theme.fontBody
                             // 选中项加粗：只靠颜色区分对色觉障碍不友好，
                             // 下面那条下划线也是同一个道理。
-                            font.weight: parent.current ? Font.DemiBold : Font.Normal
-                            color: parent.current ? theme.body
-                                                  : tapHover.hovered ? theme.body : theme.muted
+                            font.weight: tabButton.current ? Font.DemiBold : Font.Normal
+                            color: tabButton.current || tabButton.hovered ? theme.body : theme.muted
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
                         }
 
                         // 选中态用下划线而不是整块底色：页签条与内容区同底色，
                         // 填色块会把两者切开，反而更碎。
-                        Rectangle {
-                            anchors.bottom: parent.bottom
-                            width: parent.width
-                            height: 2
-                            color: parent.current ? theme.accent : "transparent"
-                        }
+                        background: Rectangle {
+                            color: "transparent"
+                            border.width: tabButton.visualFocus ? 2 : 0
+                            border.color: theme.accent
 
-                        HoverHandler { id: tapHover }
-                        TapHandler { onTapped: root.tab = parent.index }
+                            Rectangle {
+                                anchors.bottom: parent.bottom
+                                width: parent.width
+                                height: 2
+                                color: tabButton.current ? theme.accent : "transparent"
+                            }
+                        }
                     }
                 }
             }
@@ -316,7 +324,8 @@ ApplicationWindow {
         // ── 错误提示条 ───────────────────────────────────────
         Rectangle {
             Layout.fillWidth: true
-            Layout.preferredHeight: visible ? 38 : 0
+            // 原因常常不止一行，截断了就不知道该改什么。
+            Layout.preferredHeight: visible ? Math.max(38, errorText.implicitHeight + 16) : 0
             visible: bridge.lastError !== ""
             // 比正文底色暗的红：错误文字本身是亮红，底色再亮两者就糊在一起。
             color: Qt.darker(theme.danger, 3.4)
@@ -328,17 +337,19 @@ ApplicationWindow {
                 spacing: theme.gap
 
                 Text {
+                    id: errorText
                     text: bridge.lastError
                     // 错误条底色已经是暗红，文字用接近白的正文色最清楚；
                     // 红底红字即便比值够也难读。
                     color: theme.body
                     font.pixelSize: theme.fontBody
-                    elide: Text.ElideRight
+                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                     Layout.fillWidth: true
                 }
 
                 ActionButton {
                     text: "✕"
+                    Accessible.name: root.t("gui.close")
                     // 原来 24×22，是全界面最难点的一个。见方 28 才好瞄。
                     implicitHeight: theme.iconButton
                     implicitWidth: theme.iconButton
@@ -390,22 +401,58 @@ ApplicationWindow {
                         ruleEnabled: model.display_enabled ?? false
                         trafficUp:   model.display_bytes_up ?? "0 B"
                         trafficDown: model.display_bytes_down ?? "0 B"
+                        active:      model.display_active ?? 0
                         connections: model.display_connections ?? 0
+                        reason:      model.display_reason ?? ""
                         errors:      model.display_errors ?? 0
 
                         onStartRequested: bridge.startRule(ruleId)
                         onStopRequested: bridge.stopRule(ruleId)
                         onEnabledToggled: function (value) { bridge.setRuleEnabled(ruleId, value) }
                         onEditRequested: editor.openExisting(ruleId)
-                        onDeleteRequested: deleteDialog.ask(ruleId, ruleName || ruleId)
+                        onCopyRequested: root.copySetup(ruleId)
+                        onDeleteRequested: deleteDialog.ask(ruleId, ruleName || ruleId,
+                                                            status === "running")
                     }
 
-                    Text {
+                    ColumnLayout {
                         anchors.centerIn: parent
+                        width: Math.min(560, parent.width - 40)
                         visible: ruleList.count === 0
-                        text: root.t("gui.empty_rules")
-                        color: theme.muted
-                        font.pixelSize: theme.fontTitle
+                        spacing: theme.pad
+
+                        readonly property bool broken: bridge.configError !== ""
+
+                        Text {
+                            text: root.t(parent.broken ? "gui.config_broken" : "gui.empty_rules")
+                            color: theme.body
+                            font.pixelSize: theme.fontTitle
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                        }
+
+                        Text {
+                            text: parent.broken ? bridge.configError : root.t("gui.empty_rules_hint")
+                            color: parent.broken ? theme.danger : theme.muted
+                            font.pixelSize: theme.fontBody
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                            lineHeight: 1.3
+                            Layout.fillWidth: true
+                        }
+
+                        ActionButton {
+                            text: root.t(parent.broken ? "gui.open_settings" : "gui.new_rule")
+                            variant: "primary"
+                            Layout.alignment: Qt.AlignHCenter
+                            onClicked: {
+                                if (parent.broken)
+                                    root.tab = 2
+                                else
+                                    editor.openNew()
+                            }
+                        }
                     }
                 }
             }
@@ -413,6 +460,7 @@ ApplicationWindow {
             LogView {
                 bridge: bridge
                 model: logModel
+                onEnableRequested: bridge.enableLogging(true)
             }
 
             SettingsPanel { bridge: bridge }
@@ -422,7 +470,6 @@ ApplicationWindow {
     RuleEditor {
         id: editor
         bridge: bridge
-        onSaved: ruleModel.refresh()
     }
 
     ConfirmDialog {
@@ -432,16 +479,14 @@ ApplicationWindow {
 
         property string pendingId: ""
 
-        function ask(id, name) {
+        function ask(id, name, running) {
             pendingId = id
-            message = root.tf("gui.delete_confirm", { name: name })
+            message = root.tf(running ? "gui.delete_running_confirm" : "gui.delete_confirm",
+                              { name: name })
             open()
         }
 
-        onAccepted: {
-            bridge.deleteRule(pendingId)
-            ruleModel.refresh()
-        }
+        onAccepted: bridge.deleteRule(pendingId)
     }
 
     ConfirmDialog {
@@ -455,10 +500,60 @@ ApplicationWindow {
         }
     }
 
+    /// 把客户端接入设置放进剪贴板，并在底部说一声复制了什么。
+    function copySetup(id) {
+        var text = bridge.clientSetup(id)
+        if (text === "")
+            return
+        clipboard.text = text
+        clipboard.selectAll()
+        clipboard.copy()
+        clipboard.text = ""
+        // 只说变量名，内容里可能有密码。
+        toast.show(root.tf("gui.copied_setup",
+                           { what: text.indexOf("http") === 0 ? "Base URL"
+                                                              : text.replace(/^export |^\$env:/, "").split("=")[0] }))
+    }
+
+    // QML 没有直接的剪贴板接口，借一个看不见的文本框。
+    TextEdit { id: clipboard; visible: false }
+
+    Rectangle {
+        id: toast
+
+        function show(message) {
+            toastText.text = message
+            toastTimer.restart()
+        }
+
+        visible: toastTimer.running
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 24
+        width: Math.min(parent.width - 40, toastText.implicitWidth + 32)
+        height: toastText.height + 20
+        radius: theme.radius
+        color: theme.raised
+        border.width: 1
+        border.color: theme.borderStrong
+
+        Text {
+            id: toastText
+            anchors.centerIn: parent
+            width: Math.min(implicitWidth, toast.parent.width - 72)
+            color: theme.body
+            font.pixelSize: theme.fontBody
+            wrapMode: Text.WordWrap
+        }
+
+        Timer { id: toastTimer; interval: 4000 }
+    }
+
     /// 首次露面。开机自启拉起来时待在托盘里；没有托盘（或关掉了缩到托盘）就最小化到
     /// 任务栏——总之别在登录时把窗口甩到用户面前。平常启动照常显示。
     function initialShow() {
-        if (!bridge.launchedAtLogin)
+        // 配置没读出来时例外：代理没在跑，不说的话用户只会觉得网断了。
+        if (!bridge.launchedAtLogin || bridge.configError !== "")
             root.show()
         else if (!root.wantsTray())
             root.showMinimized()
@@ -471,8 +566,8 @@ ApplicationWindow {
         // 托盘到底能不能用，要等 Tray.qml 装完回填 trayAvailable 才知道，而各个
         // onCompleted 的先后没有保证：推到本轮事件处理的末尾再决定显示与否。
         Qt.callLater(root.initialShow)
-        // 开机自启的意义在于登录后代理就在跑，不必再手动点「全部启用」。
-        if (bridge.launchedAtLogin)
+        // 开机自启的意义在于登录后代理就在跑，不必再手动点「全部启动」。
+        if (bridge.launchedAtLogin && bridge.configError === "")
             bridge.startAll()
     }
 }

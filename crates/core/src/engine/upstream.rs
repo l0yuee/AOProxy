@@ -7,8 +7,9 @@
 //! - `https`：通过 HTTPS CONNECT 隧道（TLS 连接到代理）。
 //! - `socks5`：通过 SOCKS5 代理（支持用户名密码认证，远端 DNS 解析）。
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -24,7 +25,7 @@ pub enum UpstreamConn {
     /// rustls 的会话状态有数 KB，直接内联会把整个 enum 撑到那个尺寸，
     /// 连 Direct 路径也要按最大变体搬运，故装箱。
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
-    /// 已建立的上游连接之上再套一层 TLS，用于 `wrap_tls`。
+    /// 已建立的上游连接之上再套一层 TLS，用于 `https://` 目标。
     /// 内层可以是任意 UpstreamConn（直连、HTTP CONNECT 隧道、SOCKS5），故递归装箱。
     Nested(Box<tokio_rustls::client::TlsStream<UpstreamConn>>),
 }
@@ -79,98 +80,150 @@ impl AsyncWrite for UpstreamConn {
     }
 }
 
-/// 拨通到 `target_host:target_port` 的连接，路由由 `upstream` 配置决定。
+/// 建立一条出站连接的总时限，含域名解析、TCP、上游代理的握手与 TLS。
 ///
-/// - 上游日志（"经上游 socks5 …"）由调用方记录，本函数只负责建立连接。
-pub async fn dial(
+/// 上游接了连接却一声不吭时（代理卡死、端口填错），没有它请求会永远挂着，客户端等不到
+/// 任何错误。只限建立连接：发出请求之后等多久是目标的事，大模型想上几分钟很正常。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 一个地址迟迟连不上时，隔多久并行试下一个（RFC 8305 的建议值）。
+const NEXT_ADDRESS_DELAY: Duration = Duration::from_millis(250);
+
+/// 建立到 `host:port` 的连接，路由由 `upstream` 配置决定；`use_tls` 为真时
+/// 再与目标握一次 TLS，SNI 用 `host`。
+///
+/// 只负责建立连接，成败的日志由调用方记。
+pub async fn connect(
     upstream: &Upstream,
-    target_host: &str,
-    target_port: u16,
+    host: &str,
+    port: u16,
+    use_tls: bool,
 ) -> Result<UpstreamConn> {
+    let establish = async {
+        let conn = dial(upstream, host, port).await?;
+        if use_tls {
+            // 目标可能在 CONNECT 或 SOCKS5 隧道之后，所以套在任意内层之上。
+            let tls = upgrade_tls(conn, host).await?;
+            Ok(UpstreamConn::Nested(Box::new(tls)))
+        } else {
+            Ok(conn)
+        }
+    };
+    tokio::time::timeout(CONNECT_TIMEOUT, establish)
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::UpstreamTimeout {
+                // 走上游代理时卡住的多半是它，报它的地址才好排查。
+                address: match (upstream.kind, &upstream.address) {
+                    (UpstreamKind::Direct, _) | (_, None) => join_host_port(host, port),
+                    (_, Some(proxy)) => proxy.clone(),
+                },
+                secs: CONNECT_TIMEOUT.as_secs(),
+            })
+        })
+}
+
+async fn dial(upstream: &Upstream, host: &str, port: u16) -> Result<UpstreamConn> {
+    if upstream.kind == UpstreamKind::Direct {
+        return Ok(UpstreamConn::Tcp(connect_tcp(host, port).await?));
+    }
+    let (proxy_host, proxy_port) = upstream.host_port()?;
+    let tcp = connect_tcp(proxy_host, proxy_port).await?;
+    let credentials = upstream.credentials();
     match upstream.kind {
-        UpstreamKind::Direct => dial_direct(target_host, target_port).await,
+        UpstreamKind::Direct => unreachable!("handled above"),
         UpstreamKind::Http => {
-            let (proxy_host, proxy_port) = upstream.host_port()?;
-            dial_http_connect(proxy_host, proxy_port, target_host, target_port, &upstream.username, &upstream.password, false).await
+            http_connect(UpstreamConn::Tcp(tcp), host, port, credentials).await
         }
         UpstreamKind::Https => {
-            let (proxy_host, proxy_port) = upstream.host_port()?;
-            let owned_host = proxy_host.to_owned();
-            dial_http_connect(&owned_host, proxy_port, target_host, target_port, &upstream.username, &upstream.password, true).await
+            let tls = upgrade_tls(tcp, proxy_host).await?;
+            http_connect(UpstreamConn::Tls(Box::new(tls)), host, port, credentials).await
         }
-        UpstreamKind::Socks5 => {
-            let (proxy_host, proxy_port) = upstream.host_port()?;
-            let owned_host = proxy_host.to_owned();
-            dial_socks5(
-                &owned_host,
-                proxy_port,
-                target_host,
-                target_port,
-                upstream.username.as_deref(),
-                upstream.password.as_deref(),
-            )
-            .await
+        UpstreamKind::Socks5 => socks5_connect(tcp, host, port, credentials).await,
+    }
+}
+
+// ─────────────── TCP ───────────────
+
+async fn connect_tcp(host: &str, port: u16) -> Result<TcpStream> {
+    let stream = race_addresses(host, port)
+        .await
+        .map_err(|source| Error::UpstreamUnreachable {
+            address: join_host_port(host, port),
+            source,
+        })?;
+    super::tune_socket(&stream);
+    Ok(stream)
+}
+
+/// 解析域名并连上其中一个地址：前一个失败或 250ms 还没连上，就并行试下一个。
+///
+/// 逐个试的话，IPv6 不通的网络上每个请求都要先等满系统的连接超时（Linux 上约两分钟）
+/// 才轮到能用的 IPv4 地址。
+async fn race_addresses(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    let mut queue = interleave_families(resolved).into_iter();
+    let mut attempts = tokio::task::JoinSet::new();
+    let mut last_error = None;
+    loop {
+        if let Some(addr) = queue.next() {
+            attempts.spawn(TcpStream::connect(addr));
+        } else if attempts.is_empty() {
+            return Err(last_error.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "no address found for host")
+            }));
+        }
+        tokio::select! {
+            Some(done) = attempts.join_next() => match done {
+                Ok(Ok(stream)) => return Ok(stream), // 其余尝试随 JoinSet 一起取消
+                Ok(Err(e)) => last_error = Some(e),
+                Err(e) => last_error = Some(std::io::Error::other(e)),
+            },
+            _ = tokio::time::sleep(NEXT_ADDRESS_DELAY), if queue.len() > 0 => {}
         }
     }
 }
 
-// ─────────────── 直连 ───────────────
-
-async fn dial_direct(host: &str, port: u16) -> Result<UpstreamConn> {
-    let stream = TcpStream::connect((host, port)).await.map_err(|e| {
-        Error::UpstreamUnreachable {
-            address: join_host_port(host, port),
-            source: e,
-        }
-    })?;
-    stream.set_nodelay(true).ok();
-    Ok(UpstreamConn::Tcp(stream))
+/// 两种地址族交替排列，以系统排在最前的那一族开头。
+fn interleave_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let first_is_v6 = addrs.first().is_some_and(SocketAddr::is_ipv6);
+    let (preferred, other): (Vec<_>, Vec<_>) =
+        addrs.into_iter().partition(|a| a.is_ipv6() == first_is_v6);
+    let mut other = other.into_iter();
+    let mut out = Vec::new();
+    for addr in preferred {
+        out.push(addr);
+        out.extend(other.next());
+    }
+    out.extend(other);
+    out
 }
 
 // ─────────────── HTTP CONNECT ───────────────
 
-async fn dial_http_connect(
-    proxy_host: &str,
-    proxy_port: u16,
+/// 在已连上代理的 `conn` 上请求一条到目标的隧道。
+async fn http_connect(
+    mut conn: UpstreamConn,
     target_host: &str,
     target_port: u16,
-    username: &Option<String>,
-    password: &Option<String>,
-    use_tls: bool,
+    credentials: Option<(&str, &str)>,
 ) -> Result<UpstreamConn> {
-    let proxy_address = join_host_port(proxy_host, proxy_port);
-    let tcp = TcpStream::connect((proxy_host, proxy_port))
-        .await
-        .map_err(|e| Error::UpstreamUnreachable {
-            address: proxy_address.clone(),
-            source: e,
-        })?;
-    tcp.set_nodelay(true).ok();
-
-    let mut conn: UpstreamConn = if use_tls {
-        let tls_stream = upgrade_tls(tcp, proxy_host).await?;
-        UpstreamConn::Tls(Box::new(tls_stream))
-    } else {
-        UpstreamConn::Tcp(tcp)
-    };
-
-    // 发送 CONNECT 请求。IPv6 字面量必须带方括号，否则 `::1:443` 分不出哪段是端口。
+    // 主机名要拼进请求行，入口处都查过，这里再挡一道：混进换行就能伪造首部。
+    if target_host.contains(|c: char| c.is_control() || c.is_whitespace()) {
+        return Err(Error::InvalidAddress(target_host.escape_debug().to_string()));
+    }
+    // IPv6 字面量必须带方括号，否则 `::1:443` 分不出哪段是端口。
     let authority = join_host_port(target_host, target_port);
     let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
-    if let (Some(u), Some(p)) = (username.as_deref(), password.as_deref()) {
-        let cred = base64::engine::general_purpose::STANDARD
-            .encode(format!("{u}:{p}"));
+    if let Some((u, p)) = credentials {
+        let cred = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
         req.push_str(&format!("Proxy-Authorization: Basic {cred}\r\n"));
     }
     req.push_str("\r\n");
 
     use tokio::io::AsyncWriteExt;
-    conn.write_all(req.as_bytes())
-        .await
-        .map_err(|e| Error::UpstreamUnreachable {
-            address: proxy_address,
-            source: e,
-        })?;
+    conn.write_all(req.as_bytes()).await?;
+    conn.flush().await?;
     read_connect_response(&mut conn, &authority).await?;
     Ok(conn)
 }
@@ -179,7 +232,7 @@ async fn dial_http_connect(
 /// 不停发数据却始终不给空行的上游，免得缓冲无限长大。
 const MAX_CONNECT_RESPONSE: usize = 8 * 1024;
 
-/// 读 CONNECT 应答头，读到空行为止，并确认状态码是 200。
+/// 读 CONNECT 应答头，读到空行为止，并确认状态码是 2xx（RFC 9110 §9.3.6）。
 ///
 /// 逐字节读：应答头之后紧跟着的就是隧道数据——服务端先说话的协议（SSH、SMTP）
 /// 会和应答挤在同一个包里到达，成块读会把它们一并吞进缓冲、随后丢掉。
@@ -201,9 +254,9 @@ where
     }
 
     match parse_connect_status(&head) {
-        200 if head.ends_with(b"\r\n\r\n") => Ok(()),
-        // 状态行是 200，应答头却没说完就断了或超长：隧道的起点无从确定。
-        200 => Err(Error::Io(std::io::Error::new(
+        200..=299 if head.ends_with(b"\r\n\r\n") => Ok(()),
+        // 状态行说成功，应答头却没说完就断了或超长：隧道的起点无从确定。
+        200..=299 => Err(Error::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "incomplete CONNECT response from upstream proxy",
         ))),
@@ -228,49 +281,27 @@ fn parse_connect_status(response: &[u8]) -> u16 {
 
 // ─────────────── SOCKS5 ───────────────
 
-async fn dial_socks5(
-    proxy_host: &str,
-    proxy_port: u16,
+async fn socks5_connect(
+    tcp: TcpStream,
     target_host: &str,
     target_port: u16,
-    username: Option<&str>,
-    password: Option<&str>,
+    credentials: Option<(&str, &str)>,
 ) -> Result<UpstreamConn> {
-    use tokio_socks::tcp::Socks5Stream;
+    use tokio_socks::{tcp::Socks5Stream, TargetAddr};
 
-    let proxy_addr = join_host_port(proxy_host, proxy_port);
-
-    // 判断 target 是 IP 还是域名，以便选对 tokio-socks API
-    let stream = if let Ok(ip) = target_host.parse::<IpAddr>() {
-        let target = std::net::SocketAddr::new(ip, target_port);
-        match (username, password) {
-            (Some(u), Some(p)) => {
-                Socks5Stream::connect_with_password(&*proxy_addr, target, u, p)
-                    .await
-                    .map_err(Error::Socks)?
-            }
-            _ => Socks5Stream::connect(&*proxy_addr, target)
-                .await
-                .map_err(Error::Socks)?,
-        }
-    } else {
-        // 域名：让代理做 DNS 解析（远端 DNS）
-        let target = (target_host, target_port);
-        match (username, password) {
-            (Some(u), Some(p)) => {
-                Socks5Stream::connect_with_password(&*proxy_addr, target, u, p)
-                    .await
-                    .map_err(Error::Socks)?
-            }
-            _ => Socks5Stream::connect(&*proxy_addr, target)
-                .await
-                .map_err(Error::Socks)?,
-        }
+    // 域名原样交给代理解析（远端 DNS），IP 则按地址发。
+    let target = match target_host.parse::<IpAddr>() {
+        Ok(ip) => TargetAddr::Ip(SocketAddr::new(ip, target_port)),
+        Err(_) => TargetAddr::Domain(target_host.into(), target_port),
     };
-
-    let tcp: TcpStream = stream.into_inner();
-    tcp.set_nodelay(true).ok();
-    Ok(UpstreamConn::Tcp(tcp))
+    let stream = match credentials {
+        Some((u, p)) => {
+            Socks5Stream::connect_with_password_and_socket(tcp, target, u, p).await
+        }
+        None => Socks5Stream::connect_with_socket(tcp, target).await,
+    }
+    .map_err(Error::Socks)?;
+    Ok(UpstreamConn::Tcp(stream.into_inner()))
 }
 
 // ─────────────── TLS 升级 ───────────────
@@ -310,14 +341,23 @@ where
     connector.connect(name, stream).await.map_err(Error::Io)
 }
 
-/// 给已拨通的上游连接再套一层 TLS，用于转发到 `https://` 目标。
-///
-/// 目标既可能是直连的站点，也可能在 CONNECT 隧道或 SOCKS5 隧道之后，
-/// 故包一层 [`UpstreamConn::Nested`] 而不是限定内层类型。
-pub async fn wrap_tls(conn: UpstreamConn, server_name: &str) -> Result<UpstreamConn> {
-    let tls = upgrade_tls(conn, server_name).await?;
-    Ok(UpstreamConn::Nested(Box::new(tls)))
-}
-
 /// UpstreamConn 的内部类型都是 Unpin，显式声明以满足 copy_bidirectional 的约束。
 impl Unpin for UpstreamConn {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_families_alternate() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let (v6a, v6b, v4a, v4b) =
+            (a("[::1]:1"), a("[::2]:1"), a("1.1.1.1:1"), a("2.2.2.2:1"));
+        assert_eq!(
+            interleave_families(vec![v6a, v6b, v4a, v4b]),
+            [v6a, v4a, v6b, v4b]
+        );
+        assert_eq!(interleave_families(vec![v4a, v6a, v6b]), [v4a, v6a, v6b]);
+        assert!(interleave_families(vec![]).is_empty());
+    }
+}

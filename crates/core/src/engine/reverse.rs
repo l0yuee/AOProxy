@@ -17,21 +17,18 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
 
-use http::{Request, Response, StatusCode, Uri};
+use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_util::sync::CancellationToken;
 
-use crate::config::Rule;
+use crate::config::{Rule, Target};
 use crate::engine::auth;
-use crate::engine::forward::format_duration;
 use crate::engine::http_relay::{
-    self, relay_response, send_upstream, text_response, BoxError, ProxyBody,
+    self, drain_body, text_response, BoxError, Destination, ProxyBody, TunnelSlot,
+    DRAIN_LIMIT_UNAUTHENTICATED,
 };
-use crate::engine::listener::HANDSHAKE_TIMEOUT;
 use crate::status::Stats;
 
 // ─────────────── 公开入口 ───────────────
@@ -42,27 +39,15 @@ pub async fn handle_reverse<S>(
     peer_addr: SocketAddr,
     rule: &Arc<Rule>,
     stats: &Arc<Stats>,
+    cancel: &CancellationToken,
 ) -> Result<(), BoxError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let rule = Arc::clone(rule);
-    let stats = Arc::clone(stats);
-
-    // 不设 timer 的话 hyper 默认的请求头超时不生效，慢吞吞发头的连接会一直挂着。
-    hyper::server::conn::http1::Builder::new()
-        .timer(TokioTimer::new())
-        .header_read_timeout(HANDSHAKE_TIMEOUT)
-        .serve_connection(
-            TokioIo::new(stream),
-            service_fn(move |req: Request<Incoming>| {
-                let rule = Arc::clone(&rule);
-                let stats = Arc::clone(&stats);
-                async move { serve_reverse(req, peer_addr, rule, stats).await }
-            }),
-        )
-        .await?;
-    Ok(())
+    http_relay::serve_connection(stream, rule, stats, cancel, |req, slot| {
+        serve_reverse(req, peer_addr, Arc::clone(rule), Arc::clone(stats), slot)
+    })
+    .await
 }
 
 // ─────────────── 核心处理 ───────────────
@@ -72,171 +57,56 @@ async fn serve_reverse(
     peer_addr: SocketAddr,
     rule: Arc<Rule>,
     stats: Arc<Stats>,
-) -> Result<Response<ProxyBody>, std::convert::Infallible> {
+    slot: TunnelSlot,
+) -> Response<ProxyBody> {
     // ── Basic 认证（未配置时 check_basic 直接放行）──
     let credential = req
         .headers()
         .get(http::header::PROXY_AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     if !auth::check_basic(&rule.auth, credential).is_ok() {
-        stats.auth_fail();
-        log_auth_failure(&rule, peer_addr);
-        let mut resp = text_response(
-            StatusCode::PROXY_AUTHENTICATION_REQUIRED,
-            "Proxy Authentication Required",
-        );
-        resp.headers_mut().insert(
-            http::header::PROXY_AUTHENTICATE,
-            http::HeaderValue::from_static("Basic realm=\"AOProxy\""),
-        );
-        return Ok(resp);
+        auth::record_failure(&rule, &stats, peer_addr);
+        drain_body(req.into_body(), DRAIN_LIMIT_UNAUTHENTICATED).await;
+        return http_relay::proxy_auth_required();
     }
 
     // ── 路径令牌认证（未配置时原样返回）──
     let original_path = req
         .uri()
         .path_and_query()
-        .map(|p| p.as_str().to_owned())
-        .unwrap_or_else(|| "/".to_owned());
+        .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
 
     let Ok(stripped_path) = auth::check_path_token(&rule.auth, &original_path) else {
-        stats.auth_fail();
-        log_auth_failure(&rule, peer_addr);
+        auth::record_failure(&rule, &stats, peer_addr);
+        drain_body(req.into_body(), DRAIN_LIMIT_UNAUTHENTICATED).await;
         // 回 404 而不是 401：令牌错误与路径不存在对外表现一致，不给探测者信号。
-        return Ok(text_response(StatusCode::NOT_FOUND, "Not Found"));
+        return text_response(StatusCode::NOT_FOUND, "Not Found");
     };
+
+    // 把反向规则的端口填进了 HTTPS_PROXY。照转给目标只会换来一个看不懂的断连，
+    // 不如直说；放在认证之后，不给探测者多余的信息。
+    if req.method() == Method::CONNECT {
+        return text_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "AOProxy: this port is a reverse rule. Use it as the API base URL, not as a proxy\n",
+        );
+    }
 
     // ── 解析目标 ──
-    let Some(target) = rule.target.as_deref().and_then(parse_target) else {
+    let Some(target) = rule.target.as_deref().and_then(|t| Target::parse(t).ok()) else {
+        // 启动时校验过，走不到这里。
         stats.error();
-        tracing::warn!(rule_id = %rule.id, "rule has no usable target");
-        return Ok(text_response(StatusCode::BAD_GATEWAY, "Bad Gateway"));
+        return text_response(StatusCode::BAD_GATEWAY, "Bad Gateway");
     };
 
-    let forward_path = join_path(&target.base_path, &stripped_path);
-    let method = req.method().clone();
-    tracing::debug!(
-        rule_id = %rule.id,
-        "{}",
-        crate::i18n::tr_args(
-            "log.request",
-            &[
-                ("method", method.as_str()),
-                ("path", http_relay::path_only(&forward_path)),
-            ]
-        )
-    );
-
-    // ── 构造转发请求：头部清洗 + Host 重写 + origin-form URI ──
-    let (mut parts, body) = req.into_parts();
-    parts.headers = http_relay::strip_hop_by_hop(&parts.headers);
-    http_relay::set_host(
-        &mut parts.headers,
-        &http_relay::host_header(&target.host, target.port, target.default_port()),
-    );
-    parts.version = http::Version::HTTP_11;
-    parts.uri = match forward_path.parse::<Uri>() {
-        Ok(uri) => uri,
-        Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "Bad request URI")),
+    let path = join_path(&target.base_path, &stripped_path);
+    let dest = Destination {
+        use_tls: target.use_tls,
+        host: &target.host,
+        port: target.port,
+        path: &path,
     };
-
-    // ── 转发 ──
-    let start = Instant::now();
-    let outbound = Request::from_parts(parts, body);
-    match send_upstream(
-        &rule.upstream,
-        target.use_tls,
-        &target.host,
-        target.port,
-        outbound,
-    )
-    .await
-    {
-        Ok(resp) => {
-            let is_sse = http_relay::is_event_stream(resp.headers());
-            tracing::info!(
-                rule_id = %rule.id,
-                "{}",
-                crate::i18n::tr_args(
-                    "log.response",
-                    &[
-                        ("status", resp.status().as_str()),
-                        ("dur", &format_duration(start.elapsed())),
-                        ("extra", if is_sse { " · SSE" } else { "" }),
-                    ],
-                )
-            );
-            Ok(relay_response(resp))
-        }
-        Err(e) => {
-            stats.error();
-            tracing::warn!(
-                rule_id = %rule.id,
-                "upstream request failed for {}:{}: {e}",
-                target.host,
-                target.port
-            );
-            Ok(text_response(StatusCode::BAD_GATEWAY, "Bad Gateway"))
-        }
-    }
-}
-
-fn log_auth_failure(rule: &Rule, peer_addr: SocketAddr) {
-    tracing::warn!(
-        rule_id = %rule.id,
-        "{}",
-        crate::i18n::tr_args("log.auth_failed", &[("peer", &peer_addr.to_string())])
-    );
-}
-
-// ─────────────── 目标解析 ───────────────
-
-/// 拆开的目标地址。
-#[derive(Debug, PartialEq, Eq)]
-struct Target {
-    use_tls: bool,
-    host: String,
-    port: u16,
-    /// 目标 URL 自带的基路径，已去掉末尾斜杠；无基路径时为空串。
-    base_path: String,
-}
-
-impl Target {
-    fn default_port(&self) -> u16 {
-        if self.use_tls {
-            443
-        } else {
-            80
-        }
-    }
-}
-
-/// 解析 `http(s)://host[:port][/base]`。缺少 scheme 时返回 `None`（配置校验也会拦）。
-fn parse_target(url: &str) -> Option<Target> {
-    let (use_tls, rest) = match url.strip_prefix("https://") {
-        Some(r) => (true, r),
-        None => (false, url.strip_prefix("http://")?),
-    };
-
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    if authority.is_empty() {
-        return None;
-    }
-
-    let default_port = if use_tls { 443 } else { 80 };
-    let (host, port) = crate::config::parse_host_port(authority)
-        .map(|(h, p)| (h.to_owned(), p))
-        .unwrap_or_else(|_| (authority.to_owned(), default_port));
-
-    Some(Target {
-        use_tls,
-        host,
-        port,
-        base_path: path.trim_end_matches('/').to_owned(),
-    })
+    http_relay::forward(req, dest, &rule, &stats, &slot).await
 }
 
 /// 把目标基路径接在请求路径前面。`base` 要么为空，要么以 `/` 开头且不以 `/` 结尾。
@@ -245,6 +115,8 @@ fn join_path(base: &str, rest: &str) -> String {
         rest.to_owned()
     } else if rest == "/" {
         base.to_owned()
+    } else if let Some(query) = rest.strip_prefix("/?") {
+        format!("{base}?{query}")
     } else {
         format!("{base}{rest}")
     }
@@ -255,39 +127,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_plain_host() {
-        let t = parse_target("https://api.anthropic.com").unwrap();
-        assert_eq!(
-            t,
-            Target {
-                use_tls: true,
-                host: "api.anthropic.com".to_owned(),
-                port: 443,
-                base_path: String::new(),
-            }
-        );
-    }
-
-    #[test]
-    fn parses_port_and_base_path() {
-        let t = parse_target("http://10.0.0.5:8000/api/").unwrap();
-        assert!(!t.use_tls);
-        assert_eq!(t.host, "10.0.0.5");
-        assert_eq!(t.port, 8000);
-        assert_eq!(t.base_path, "/api");
-    }
-
-    #[test]
-    fn rejects_missing_scheme() {
-        assert!(parse_target("api.anthropic.com").is_none());
-        assert!(parse_target("https://").is_none());
-    }
-
-    #[test]
     fn joins_base_path() {
         assert_eq!(join_path("", "/v1/messages"), "/v1/messages");
         assert_eq!(join_path("/api", "/v1/messages"), "/api/v1/messages");
         assert_eq!(join_path("/api", "/"), "/api");
+        assert_eq!(join_path("/api", "/?a=1"), "/api?a=1");
         // 查询串跟着路径一起过去
         assert_eq!(join_path("/api", "/v1?stream=true"), "/api/v1?stream=true");
     }

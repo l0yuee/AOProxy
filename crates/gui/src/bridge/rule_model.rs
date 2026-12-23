@@ -8,7 +8,7 @@ use std::pin::Pin;
 
 use cxx_qt_lib::QString;
 
-use aoproxy_core::engine::forward::format_bytes;
+use aoproxy_core::format::format_bytes;
 use aoproxy_core::RuleStatus;
 
 // ─────────────────────── 行数据 ───────────────────────
@@ -25,7 +25,7 @@ pub(super) fn status_tag(status: &RuleStatus) -> &'static str {
 }
 
 /// 单条规则的快照，由 Engine 状态提取。
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 pub struct RuleRow {
     pub id: String,
     pub name: String,
@@ -38,13 +38,17 @@ pub struct RuleRow {
     pub enabled: bool,
     pub bytes_up: u64,
     pub bytes_down: u64,
+    /// 正开着的连接数与累计连接数。
+    pub active: u32,
     pub connections: u32,
     pub errors: u32,
+    /// 启动失败的原因，其他状态下为空。
+    pub reason: String,
 }
 
 // ─────────────────────── Rust 状态 ───────────────────────
 
-/// 不存引擎：它每次刷新时去共享上下文里取（见 [`RuleModelState::rebuild_rows`]）。
+/// 不存引擎：它每次刷新时去共享上下文里取（见 [`RuleModelState::current_rows`]）。
 #[derive(Default)]
 pub struct RuleModelState {
     rows: Vec<RuleRow>,
@@ -60,17 +64,16 @@ impl RuleModelState {
     ///
     /// 引擎每次都去共享上下文里取：启动时配置读不出来就没有引擎，
     /// 要等设置页换上能读的配置文件才有。
-    fn rebuild_rows(&mut self) {
+    fn current_rows() -> Vec<RuleRow> {
         let Some(engine) = super::shared::engine() else {
-            self.rows.clear();
-            return;
+            return Vec::new();
         };
         let mut statuses: HashMap<String, _> = engine
             .all_statuses()
             .into_iter()
             .map(|(id, status, snapshot)| (id, (status, snapshot)))
             .collect();
-        self.rows = engine
+        engine
             .config()
             .rules
             .iter()
@@ -88,11 +91,16 @@ impl RuleModelState {
                     enabled: rule.enabled,
                     bytes_up: snapshot.bytes_up,
                     bytes_down: snapshot.bytes_down,
+                    active: snapshot.active.max(0) as u32,
                     connections: snapshot.total as u32,
                     errors: snapshot.errors as u32,
+                    reason: match status {
+                        RuleStatus::Failed(reason) => reason,
+                        _ => String::new(),
+                    },
                 }
             })
-            .collect();
+            .collect()
     }
 }
 
@@ -109,6 +117,8 @@ pub mod qobject {
         type QVariant = cxx_qt_lib::QVariant;
         include!("cxx-qt-lib/qhash.h");
         type QHash_i32_QByteArray = cxx_qt_lib::QHash<cxx_qt_lib::QHashPair_i32_QByteArray>;
+        include!("cxx-qt-lib/qlist.h");
+        type QList_i32 = cxx_qt_lib::QList<i32>;
 
         /// 基类由 Qt 提供，cxx-qt-lib 0.7 未绑定，这里只声明类型名。
         type QAbstractListModel;
@@ -127,10 +137,6 @@ pub mod qobject {
         /// 重新从引擎拉取规则状态并通知视图。
         #[qinvokable]
         fn refresh(self: Pin<&mut RuleModel>);
-
-        /// 返回指定行的规则 ID，供 QML 中 start/stop 调用。
-        #[qinvokable]
-        fn rule_id_at(self: &RuleModel, row: i32) -> QString;
     }
 
     // ── QAbstractListModel 虚函数重写 ──
@@ -158,13 +164,26 @@ pub mod qobject {
         #[inherit]
         #[cxx_name = "endResetModel"]
         fn end_reset_model(self: Pin<&mut RuleModel>);
+
+        #[inherit]
+        fn index(self: &RuleModel, row: i32, column: i32, parent: &QModelIndex) -> QModelIndex;
+
+        #[inherit]
+        #[qsignal]
+        #[cxx_name = "dataChanged"]
+        fn data_changed(
+            self: Pin<&mut RuleModel>,
+            top_left: &QModelIndex,
+            bottom_right: &QModelIndex,
+            roles: &QList_i32,
+        );
     }
 
     impl cxx_qt::Constructor<()> for RuleModel {}
 }
 
 use cxx_qt::CxxQtType;
-use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QVariant};
+use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QVariant};
 
 /// `Constructor<()>` 由 `Initialize` 的 blanket impl 提供，所以必须实现它。
 /// 引擎句柄已由 `Default` 取好，行数据等 QML 首次调用 `refresh()` 时再拉。
@@ -184,26 +203,37 @@ mod role {
     pub const CONNECTIONS: i32 = 7;
     pub const ERRORS: i32 = 8;
     pub const ENABLED: i32 = 9;
+    pub const REASON: i32 = 10;
+    pub const ACTIVE: i32 = 11;
 }
 
 impl qobject::RuleModel {
+    /// 流量每两秒刷新一次。规则还是那几条时只通知数据变了：整表重置会把卡片全部销毁
+    /// 重建，列表跳回顶部，正按下去的按钮、键盘焦点也都丢了。
     fn refresh(mut self: Pin<&mut Self>) {
-        // 通知视图即将重置
+        let rows = RuleModelState::current_rows();
+        let old = &self.as_ref().rows;
+        if *old == rows {
+            return;
+        }
+        let same_rules =
+            old.len() == rows.len() && old.iter().zip(&rows).all(|(a, b)| a.id == b.id);
+        if same_rules {
+            self.as_mut().rust_mut().rows = rows;
+            let parent = QModelIndex::default();
+            let first = self.as_ref().index(0, 0, &parent);
+            let last = self.as_ref().index(self.as_ref().rows.len() as i32 - 1, 0, &parent);
+            // 角色列表留空表示全部。
+            self.data_changed(&first, &last, &QList::default());
+            return;
+        }
         self.as_mut().begin_reset_model();
-        self.as_mut().rust_mut().rebuild_rows();
+        self.as_mut().rust_mut().rows = rows;
         self.as_mut().end_reset_model();
         // 放在重置之后：属性变更信号会触发 QML 侧的绑定重算，
         // 此时行数据必须已经是新的。
         let count = self.as_ref().rows.len() as i32;
         self.set_count(count);
-    }
-
-    fn rule_id_at(&self, row: i32) -> QString {
-        self.rust()
-            .rows
-            .get(row as usize)
-            .map(|r| QString::from(r.id.as_str()))
-            .unwrap_or_default()
     }
 }
 
@@ -235,6 +265,8 @@ impl qobject::RuleModel {
             role::CONNECTIONS => QVariant::from(&r.connections),
             role::ERRORS => QVariant::from(&r.errors),
             role::ENABLED => QVariant::from(&r.enabled),
+            role::REASON => QVariant::from(&QString::from(r.reason.as_str())),
+            role::ACTIVE => QVariant::from(&r.active),
             _ => QVariant::default(),
         }
     }
@@ -252,6 +284,8 @@ impl qobject::RuleModel {
         names.insert(role::CONNECTIONS, QByteArray::from("display_connections"));
         names.insert(role::ERRORS, QByteArray::from("display_errors"));
         names.insert(role::ENABLED, QByteArray::from("display_enabled"));
+        names.insert(role::REASON, QByteArray::from("display_reason"));
+        names.insert(role::ACTIVE, QByteArray::from("display_active"));
         names
     }
 }

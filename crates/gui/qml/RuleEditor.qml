@@ -22,8 +22,10 @@ Dialog {
     /// 界面侧校验的结果，存不下去时显示在页脚。
     property string localError: ""
 
-    /// 存盘成功。调用方据此让列表重取——新增的那条要立刻出现在界面上。
-    signal saved()
+    /// 打开时的表单内容，关闭前据此判断有没有改动。
+    property string original: ""
+    /// 已交给引擎保存，等 ruleSaved 回话。期间不让再点。
+    property bool saving: false
 
     Theme { id: theme }
 
@@ -42,6 +44,7 @@ Dialog {
     /// 把一条规则读进表单并打开对话框。id 为空取新建模板。
     function load(id) {
         editingId = id
+        saving = false
         localError = ""
         var r = JSON.parse(bridge.ruleJson(id))
         nameField.text = r.name || ""
@@ -67,18 +70,55 @@ Dialog {
         var tls = r.tls || {}
         certField.text = tls.cert || ""
         keyField.text = tls.key || ""
+        upPass.hide()
+        authPass.hide()
+        tokenField.hide()
+        original = snapshot()
         open()
+        scroll.ScrollBar.vertical.position = 0
+        nameField.forceActiveFocus()
+    }
+
+    /// 表单里的全部内容。各字段原样取，不经 collect()：那里会补自动 ID、略去空项。
+    function snapshot() {
+        return JSON.stringify([
+            nameField.text, idField.text, enabledBox.checked, modeBox.currentIndex,
+            hostField.text, portField.text, targetField.text,
+            upstreamBox.currentIndex, upAddr.text, upUser.text, upPass.text,
+            authBox.currentIndex, authUser.text, authPass.text, tokenField.text,
+            certField.text, keyField.text
+        ])
+    }
+
+    /// 取消或 Esc。填了一半的表单不该一按就没。
+    function requestClose() {
+        if (saving)
+            return
+        if (snapshot() === original)
+            close()
+        else
+            discardDialog.open()
     }
 
     function openNew() { load("") }
     function openExisting(id) { load(id) }
 
-    /// 由名称推导 ID：只留字母数字与 -_，其余并成连字符。
-    /// 中文名什么都留不下，退回时间戳——总比和别的规则撞 ID 好。
+    /// 由名称推导 ID：只留字母数字与 -_，其余并成连字符；已被占用就加序号。
+    /// 中文名什么都留不下，用 rule。
     function deriveId(name) {
-        var s = name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-")
-                    .replace(/-+/g, "-").replace(/^-|-$/g, "")
-        return s.length > 0 ? s : "rule-" + Date.now().toString(36)
+        var base = name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-")
+                       .replace(/-+/g, "-").replace(/^-|-$/g, "") || "rule"
+        var taken = JSON.parse(bridge.ruleMenuJson()).map(function (r) { return r.id })
+        var id = base
+        for (var n = 2; taken.indexOf(id) >= 0; n++)
+            id = base + "-" + n
+        return id
+    }
+
+    /// 目标地址没写协议时补上 https://：从别处抄来的往往只有主机名。
+    function normalizedTarget() {
+        var s = targetField.text.trim()
+        return s === "" || s.indexOf("://") >= 0 ? s : "https://" + s
     }
 
     /// 收表单。可选字段一律「空就不写」：core 那边是 deny_unknown_fields
@@ -95,7 +135,7 @@ Dialog {
             auth: { kind: authKind }
         }
         if (reverse && targetField.text.trim() !== "")
-            r.target = targetField.text.trim()
+            r.target = normalizedTarget()
         if (upstreamKind !== "direct") {
             if (upAddr.text.trim() !== "") r.upstream.address = upAddr.text.trim()
             if (upUser.text !== "") r.upstream.username = upUser.text
@@ -118,7 +158,10 @@ Dialog {
     /// 那里认 Unicode 字母，界面若只认 ASCII，配置文件里的中文 ID 规则就改不了了。
     function checkLocal(r) {
         if (r.id === "") return t("valid.id_empty")
-        if (hostField.text.trim() === "" || !/^[0-9]+$/.test(portField.text.trim()))
+        var port = Number(portField.text)
+        if (!/^[0-9]+$/.test(portField.text.trim()) || port < 1 || port > 65535)
+            return t("gui.port_invalid")
+        if (hostField.text.trim() === "")
             return t("valid.listen_invalid")
         if (reverse) {
             if (!r.target) return t("valid.target_required")
@@ -148,11 +191,33 @@ Dialog {
             return
         }
         localError = ""
-        bridge.clearError()
+        saving = true
         bridge.saveRule(JSON.stringify(r), editingId === "")
-        saved()
-        close()
     }
+
+    Connections {
+        target: root.bridge
+        // 存下了才关：写盘失败时表单还在，改好再存或者抄走都行。
+        function onRuleSaved(error) {
+            root.saving = false
+            root.localError = error
+            if (error === "")
+                root.close()
+        }
+    }
+
+    ConfirmDialog {
+        id: discardDialog
+        bridge: root.bridge
+        message: root.t("gui.discard_confirm")
+        acceptText: root.t("gui.discard")
+        rejectText: root.t("gui.keep_editing")
+        onAccepted: root.close()
+    }
+
+    /// 监听地址不是本机、又没设认证：谁连得上这个端口，谁就能用。
+    readonly property bool exposed: authKind === "none" && hostField.text.trim() !== ""
+        && !/^(127\.|localhost$|\[::1\]$)/.test(hostField.text.trim())
 
     modal: true
     parent: Overlay.overlay
@@ -161,7 +226,8 @@ Dialog {
     width: Math.min(620, (parent ? parent.width : 620) - 40)
     height: Math.min(660, (parent ? parent.height : 660) - 40)
     padding: theme.pad
-    closePolicy: Popup.CloseOnEscape
+    // 不用自带的 CloseOnEscape：它直接关，来不及问要不要放弃改动。
+    closePolicy: Popup.NoAutoClose
 
     background: Rectangle {
         color: theme.surface
@@ -173,7 +239,7 @@ Dialog {
     // 校验失败的原因就摆在按钮旁边：表单可以滚动，把错误放顶部的话
     // 用户点「保存」时未必看得见。
     footer: Item {
-        implicitHeight: theme.controlHeight + theme.pad * 2
+        implicitHeight: Math.max(theme.controlHeight, errorLabel.implicitHeight) + theme.pad * 2
 
         RowLayout {
             anchors.fill: parent
@@ -181,23 +247,26 @@ Dialog {
             spacing: theme.gap
 
             Text {
+                id: errorLabel
                 text: root.localError
                 color: theme.danger
                 font.pixelSize: theme.fontBody
                 wrapMode: Text.WordWrap
-                maximumLineCount: 2
+                maximumLineCount: 3
                 elide: Text.ElideRight
                 Layout.fillWidth: true
             }
 
             ActionButton {
                 text: root.t("gui.cancel")
-                onClicked: root.close()
+                enabled: !root.saving
+                onClicked: root.requestClose()
             }
 
             ActionButton {
                 text: root.t("gui.save")
                 variant: "primary"
+                enabled: !root.saving
                 onClicked: root.submit()
             }
         }
@@ -228,6 +297,11 @@ Dialog {
             width: scroll.availableWidth
             spacing: theme.gap
 
+            Keys.onEscapePressed: root.requestClose()
+            // 输入框里按回车即保存。
+            Keys.onReturnPressed: if (!root.saving) root.submit()
+            Keys.onEnterPressed: if (!root.saving) root.submit()
+
             FieldRow {
                 label: root.t("gui.name")
                 Layout.fillWidth: true
@@ -249,6 +323,7 @@ Dialog {
 
             FieldRow {
                 label: root.t("gui.mode")
+                hint: root.t(root.reverse ? "gui.mode_reverse_hint" : "gui.mode_forward_hint")
                 Layout.fillWidth: true
                 Dropdown {
                     id: modeBox
@@ -266,6 +341,8 @@ Dialog {
 
             FieldRow {
                 label: root.t("gui.listen_host")
+                hint: root.exposed ? root.t("gui.public_warning") : root.t("gui.listen_hint")
+                hintColor: root.exposed ? theme.warning : theme.muted
                 Layout.fillWidth: true
                 LineInput {
                     id: hostField
@@ -296,7 +373,7 @@ Dialog {
                 Layout.fillWidth: true
                 LineInput {
                     id: targetField
-                    placeholderText: "https://api.example.com"
+                    placeholderText: "https://api.anthropic.com"
                     Layout.fillWidth: true
                 }
             }
@@ -327,7 +404,7 @@ Dialog {
 
             FieldRow {
                 label: root.t("gui.upstream_username")
-                hint: root.t("gui.optional")
+                hint: root.t("gui.optional_pair")
                 visible: root.upstreamKind !== "direct"
                 Layout.fillWidth: true
                 LineInput { id: upUser; Layout.fillWidth: true }
@@ -337,15 +414,16 @@ Dialog {
                 label: root.t("gui.upstream_password")
                 visible: root.upstreamKind !== "direct"
                 Layout.fillWidth: true
-                LineInput {
+                PasswordInput {
                     id: upPass
-                    echoMode: TextInput.Password
+                    bridge: root.bridge
                     Layout.fillWidth: true
                 }
             }
 
             FieldRow {
                 label: root.t("gui.auth_kind")
+                hint: root.reverse && root.authKind === "basic" ? root.t("gui.basic_reverse_hint") : ""
                 Layout.fillWidth: true
                 Dropdown {
                     id: authBox
@@ -367,9 +445,9 @@ Dialog {
                 label: root.t("gui.auth_password")
                 visible: root.authKind === "basic"
                 Layout.fillWidth: true
-                LineInput {
+                PasswordInput {
                     id: authPass
-                    echoMode: TextInput.Password
+                    bridge: root.bridge
                     Layout.fillWidth: true
                 }
             }
@@ -378,9 +456,9 @@ Dialog {
                 label: root.t("gui.auth_token")
                 visible: root.authKind === "token"
                 Layout.fillWidth: true
-                LineInput {
+                PasswordInput {
                     id: tokenField
-                    echoMode: TextInput.Password
+                    bridge: root.bridge
                     Layout.fillWidth: true
                 }
             }
@@ -407,11 +485,11 @@ Dialog {
 
             FieldRow {
                 label: root.t("gui.tls_cert")
-                hint: root.t("gui.optional")
+                hint: root.t("gui.optional_pair")
                 Layout.fillWidth: true
                 LineInput {
                     id: certField
-                    placeholderText: "C:\\certs\\site.pem"
+                    placeholderText: Qt.platform.os === "windows" ? "C:\\certs\\site.pem" : "/etc/ssl/site.pem"
                     Layout.fillWidth: true
                 }
             }
@@ -421,7 +499,7 @@ Dialog {
                 Layout.fillWidth: true
                 LineInput {
                     id: keyField
-                    placeholderText: "C:\\certs\\site.key"
+                    placeholderText: Qt.platform.os === "windows" ? "C:\\certs\\site.key" : "/etc/ssl/site.key"
                     Layout.fillWidth: true
                 }
             }

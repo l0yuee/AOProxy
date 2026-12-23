@@ -4,7 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rustls::ServerConfig;
-use rustls_pemfile::{certs, private_key};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::TlsConfig;
@@ -23,15 +24,12 @@ pub fn build_acceptor(cfg: &TlsConfig) -> Result<TlsAcceptor> {
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
 }
 
-fn load_certs(
-    path: &Path,
-) -> Result<Vec<rustls_pki_types::CertificateDer<'static>>> {
+fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let pem = std::fs::read(path).map_err(|e| Error::TlsFileRead {
         path: path.to_owned(),
         source: e,
     })?;
-    let mut cursor = std::io::Cursor::new(pem);
-    let items: Vec<_> = certs(&mut cursor)
+    let items: Vec<_> = CertificateDer::pem_slice_iter(&pem)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| Error::TlsFileRead {
             path: path.to_owned(),
@@ -43,7 +41,7 @@ fn load_certs(
     Ok(items)
 }
 
-fn load_key(path: &Path) -> Result<rustls_pki_types::PrivateKeyDer<'static>> {
+fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
     let pem = std::fs::read(path).map_err(|e| Error::TlsFileRead {
         path: path.to_owned(),
         source: e,
@@ -52,10 +50,7 @@ fn load_key(path: &Path) -> Result<rustls_pki_types::PrivateKeyDer<'static>> {
     // PKCS#8、传统 RSA（PKCS#1）与 SEC1（`BEGIN EC PRIVATE KEY`）都认，取文件里的第一把。
     // 只认前两种的话，`openssl ecparam -genkey`、acme.sh 签出的 ECC 私钥都会被当成没有私钥。
     // PEM 本身写坏了（缺结尾行之类）同样报「没有私钥」：对用户来说是同一件事。
-    match private_key(&mut std::io::Cursor::new(&pem)) {
-        Ok(Some(key)) => Ok(key),
-        Ok(None) | Err(_) => Err(Error::TlsNoKey(path.to_owned())),
-    }
+    PrivateKeyDer::from_pem_slice(&pem).map_err(|_| Error::TlsNoKey(path.to_owned()))
 }
 
 #[cfg(test)]

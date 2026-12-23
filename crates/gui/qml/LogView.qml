@@ -12,6 +12,9 @@ Item {
     property var bridge: null
     property var model: null
 
+    /// 点了「开启日志」。
+    signal enableRequested()
+
     Theme { id: theme }
 
     function t(key) { return bridge ? (bridge.language, bridge.tr(key)) : "" }
@@ -54,12 +57,59 @@ Item {
                     id: autoScroll
                     checked: true
                     text: root.t("gui.auto_scroll")
+                    onToggled: if (checked) logList.positionViewAtEnd()
+                }
+
+                ActionButton {
+                    text: root.t(copiedTimer.running ? "gui.copied" : "gui.copy_logs")
+                    compact: true
+                    enabled: logList.count > 0
+                    onClicked: {
+                        clipboard.text = root.model.plainText()
+                        clipboard.selectAll()
+                        clipboard.copy()
+                        clipboard.text = ""
+                        copiedTimer.restart()
+                    }
+
+                    Timer { id: copiedTimer; interval: 2000 }
+                    // QML 没有直接的剪贴板接口，借一个看不见的文本框。
+                    TextEdit { id: clipboard; visible: false }
                 }
 
                 ActionButton {
                     text: root.t("gui.clear_logs")
                     compact: true
                     onClicked: if (root.model) root.model.clear()
+                }
+            }
+        }
+
+        // 日志关着却只写「暂无日志」，会让人以为程序没在工作。
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 44
+            visible: root.bridge !== null && !root.bridge.loggingEnabled
+            color: theme.raised
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: theme.pad
+                anchors.rightMargin: theme.gap
+                spacing: theme.gap
+
+                Text {
+                    text: root.t("gui.logs_disabled")
+                    color: theme.warning
+                    font.pixelSize: theme.fontBody
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                }
+
+                ActionButton {
+                    text: root.t("gui.logs_turn_on")
+                    compact: true
+                    onClicked: root.enableRequested()
                 }
             }
         }
@@ -74,6 +124,8 @@ Item {
 
             // positionViewAtEnd 要等布局算完才准，延一帧再滚。
             onCountChanged: if (autoScroll.checked) scrollTimer.restart()
+            // 往上翻就是要看旧的，别再往下拽；翻回底部则继续跟着滚。
+            onMovementEnded: autoScroll.checked = atYEnd
 
             Timer {
                 id: scrollTimer
