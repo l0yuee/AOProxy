@@ -3,7 +3,7 @@
 //! 词条存放在 `assets/i18n/*.toml`，编译期嵌入二进制，运行期不读外部文件。
 //! TOML 用嵌套表书写，加载时展平为 `"err.config_read"` 这样的点分键。
 //!
-//! 当前语言是进程级全局状态：CLI 启动时按配置设定一次，GUI 在用户切换语言时更新，
+//! 当前语言是进程级全局状态：CLI 启动时按系统语言设定一次，GUI 在用户切换语言时更新，
 //! 使得日志与错误提示随界面语言即时改变，无需层层传递语言参数。
 
 use std::collections::HashMap;
@@ -132,11 +132,6 @@ pub fn tr_args(key: &str, args: &[(&str, &str)]) -> String {
     interpolate(tr(key), args)
 }
 
-/// [`tr_args`]的指定语言版本。
-pub fn tr_args_in(lang: Language, key: &str, args: &[(&str, &str)]) -> String {
-    interpolate(tr_in(lang, key), args)
-}
-
 fn interpolate(template: &str, args: &[(&str, &str)]) -> String {
     if args.is_empty() || !template.contains('{') {
         return template.to_owned();
@@ -209,7 +204,7 @@ fn system_language() -> Option<Language> {
 ///
 /// 区域由 `LC_ALL` > `LC_MESSAGES` > `LANG` 中第一个非空的决定。区域是 `C`/`POSIX`
 /// 时视为没有设语言（gettext 此时连 `LANGUAGE` 都不看）；否则 `LANGUAGE` 这张
-/// 优先级列表（`zh_CN:en_US`）更优先，取它的第一项。
+/// 优先级列表（`zh_CN:en_US`）更优先，取其中第一个本程序有译文的，都没有就取第一项。
 #[cfg(any(test, not(windows)))]
 fn locale_from_env(env: impl Fn(&str) -> Option<String>) -> Option<String> {
     let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
@@ -218,8 +213,12 @@ fn locale_from_env(env: impl Fn(&str) -> Option<String>) -> Option<String> {
     if locale == "C" || locale == "POSIX" || locale.starts_with("C.") {
         return None;
     }
-    let preferred = env("LANGUAGE")
-        .and_then(|list| list.split(':').find(|item| !item.is_empty()).map(str::to_owned));
+    let preferred = env("LANGUAGE").and_then(|list| {
+        let translated = |item: &&str| item.starts_with("zh") || item.starts_with("en");
+        let mut items = list.split(':').filter(|item| !item.is_empty());
+        let first = items.clone().next();
+        items.find(translated).or(first).map(str::to_owned)
+    });
     Some(preferred.unwrap_or(locale))
 }
 
@@ -366,9 +365,11 @@ mod tests {
         // 空值等于没设
         let vars = [("LC_ALL", ""), ("LANG", "zh_CN")];
         assert_eq!(locale_from_env(env_of(&vars)).as_deref(), Some("zh_CN"));
-        // LANGUAGE 优先于区域，取列表第一项
-        let vars = [("LANG", "en_US.UTF-8"), ("LANGUAGE", "zh_CN:en_US")];
-        assert_eq!(locale_from_env(env_of(&vars)).as_deref(), Some("zh_CN"));
+        // LANGUAGE 优先于区域，取列表里第一个有译文的
+        for (list, expected) in [("zh_CN:en_US", "zh_CN"), ("fr:zh_CN:en", "zh_CN"), ("fr", "fr")] {
+            let vars = [("LANG", "en_US.UTF-8"), ("LANGUAGE", list)];
+            assert_eq!(locale_from_env(env_of(&vars)).as_deref(), Some(expected), "{list}");
+        }
     }
 
     /// C / POSIX 区域等于没设语言，gettext 此时连 LANGUAGE 也不看。

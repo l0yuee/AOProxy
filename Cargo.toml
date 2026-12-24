@@ -12,7 +12,7 @@ edition = "2021"
 # 1.88 不是随手写的下限：依赖里的 time 0.3.55 与 cxx 1.0.202 自己就要求 1.88。
 rust-version = "1.88"
 license = "MIT"
-repository = "https://github.com/aoproxy/aoproxy"
+repository = "https://github.com/l0yuee/AOProxy"
 authors = ["AOProxy Contributors"]
 
 [workspace.dependencies]
@@ -20,12 +20,16 @@ aoproxy-core = { path = "crates/core" }
 
 # async runtime
 tokio = { version = "1.53", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
-tokio-util = { version = "0.7", features = ["io"] }
-futures-util = "0.3"
+tokio-util = "0.7"
+# 只为设 TCP 保活；tokio 自己就依赖它，没有多带一个 crate。
+socket2 = "0.6"
+
+# 只为调高描述符上限（Unix）；tokio 自己就依赖它。
+libc = "0.2"
 
 # http
-hyper = { version = "1.11", features = ["http1", "http2", "client", "server"] }
-hyper-util = { version = "0.1", features = ["tokio", "client", "client-legacy", "server", "http1", "http2"] }
+hyper = { version = "1.11", features = ["http1", "client", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 http = "1.3"
 http-body-util = "0.1"
 bytes = "1.10"
@@ -37,9 +41,7 @@ tokio-socks = "0.5"
 # tls
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12", "webpki-tokio"] }
-rustls-pemfile = "2.2"
-rustls-pki-types = "1.12"
+rustls-pki-types = { version = "1.12", features = ["std"] }
 webpki-roots = "1.0"
 
 # config
@@ -54,15 +56,14 @@ clap = { version = "4.6", features = ["derive", "wrap_help"] }
 
 # logging
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter", "time", "local-time"] }
+tracing-subscriber = { version = "0.3", features = ["fmt", "time", "local-time"] }
 
 # misc
-anyhow = "1.0"
 thiserror = "2.0"
 directories = "6.0"
 base64 = "0.22"
 parking_lot = "0.12"
-time = { version = "0.3", features = ["formatting", "local-offset", "macros"] }
+time = { version = "0.3", features = ["formatting", "local-offset"] }
 
 # gui
 # cxx 必须是 GUI crate 的直接依赖：cxx-qt 生成的桥接代码里带 #[cxx::bridge]，
@@ -77,4 +78,5 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
-panic = "abort"
+# 不设 panic = "abort"：每条连接是独立的任务，展开时 tokio 会把 panic 拦在那个任务里，
+# 一条连接出问题不至于让全部规则一起断。

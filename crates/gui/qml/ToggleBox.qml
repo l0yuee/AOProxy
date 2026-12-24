@@ -6,6 +6,7 @@ CheckBox {
     id: root
 
     Theme { id: theme }
+    KeepVisible { target: root }
 
     font.pixelSize: theme.fontBody
     spacing: theme.gap
@@ -24,8 +25,8 @@ CheckBox {
         radius: 3
         // 勾是白的，底色得用暗的那支蓝，否则勾几乎看不出来。
         color: root.checked ? theme.accentFill : theme.raised
-        border.width: 1
-        border.color: root.checked ? theme.accentFill
+        border.width: root.visualFocus ? 2 : 1
+        border.color: root.visualFocus ? theme.body : root.checked ? theme.accentFill
                                    : root.hovered ? theme.muted : theme.borderStrong
         opacity: root.enabled ? 1.0 : theme.disabledOpacity
 

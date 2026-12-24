@@ -105,7 +105,7 @@ TestCase {
         compare(bridge.requests[0].enabled, true)
     }
 
-    function test_runtime_status_does_not_change_enabled_preference() {
+    function test_check_shows_the_switch_not_the_status() {
         bridge.rules[0].status = "failed"
         bridge.statusChanged()
         compare(ruleItem(0).checked, true)

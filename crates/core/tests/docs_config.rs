@@ -7,9 +7,8 @@
 //!
 //! 覆盖方式：
 //! - 每个 ```toml 块都过一遍反序列化，抓字段名拼错、枚举取值不存在、类型不匹配。
-//! - 不含 `[rules.tls]` 的块再跑一次 [`Config::validate`]，抓端口冲突、目标 URL 非法。
-//!   带 TLS 的块跳过校验：文档里的证书路径是 `/etc/letsencrypt/...` 这类示例，
-//!   本机不存在，而 `TlsConfig::validate` 会检查文件是否存在。
+//! - 再跑一次 [`Config::validate`]，抓端口冲突、目标 URL 非法。它不读证书文件，
+//!   示例里的 `/etc/letsencrypt/...` 本机上没有也不要紧。
 
 use std::path::{Path, PathBuf};
 
@@ -32,8 +31,6 @@ struct Block {
     line: usize,
     /// 已补全成完整配置的 toml 原文。
     toml: String,
-    /// 是否含 TLS 小节（决定跑不跑 `validate`）。
-    has_tls: bool,
 }
 
 /// 提取所有 ```toml 块，并把片段补成完整配置。
@@ -87,12 +84,10 @@ fn blocks(file: &'static str, text: &str) -> Vec<Block> {
             continue; // 不是配置片段（比如纯字段说明表）
         };
 
-        let has_tls = raw.contains("[rules.tls]");
         out.push(Block {
             file,
             line: start,
             toml,
-            has_tls,
         });
     }
 
@@ -134,10 +129,10 @@ fn documented_configs_deserialize() {
     }
 }
 
-/// 不带 TLS 的配置块还要能通过业务校验。
+/// 配置块还要能通过业务校验。
 #[test]
 fn documented_configs_validate() {
-    for b in all_blocks().iter().filter(|b| !b.has_tls) {
+    for b in all_blocks() {
         let config: Config = toml::from_str(&b.toml)
             .unwrap_or_else(|e| panic!("{}:{} 解析失败：{e}", b.file, b.line));
         if let Err(e) = config.validate() {

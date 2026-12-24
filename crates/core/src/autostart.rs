@@ -1,7 +1,7 @@
 //! 开机自启：登录系统后自动启动 GUI。
 //!
-//! 只有 GUI 用得上，放在 core 是为了能写单元测试——GUI crate 关掉了测试目标
-//! （链出来的测试程序要 Qt 的运行库）。这里只和操作系统打交道，与 Qt 无关：
+//! 只有 GUI 用得上，但它只和操作系统打交道，与 Qt 无关，放在 core 里测试起来不必连着
+//! Qt 一起构建：
 //!
 //! | 平台 | 登记在哪 |
 //! |---|---|
@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 
-/// 自启时附加的命令行参数。GUI 见到它就缩在托盘里启动，并运行已启用的规则。
+/// 自启时附加的命令行参数。GUI 见到它就缩在托盘里启动。
 pub const LAUNCH_FLAG: &str = "--autostart";
 
 /// 本平台是否支持开机自启。
@@ -39,7 +39,18 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
 }
 
 fn current_exe() -> Result<PathBuf> {
-    std::env::current_exe().map_err(Error::Autostart)
+    std::env::current_exe()
+        .map(without_deleted_suffix)
+        .map_err(Error::Autostart)
+}
+
+/// Linux 上程序文件被原地升级替换后，内核给出的路径末尾多出 ` (deleted)`。
+/// 同名的新文件就在那里，登记的应当是它。
+fn without_deleted_suffix(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(real) if !path.exists() && std::path::Path::new(real).exists() => real.into(),
+        _ => path,
+    }
 }
 
 #[cfg(any(test, not(windows)))]
@@ -156,8 +167,10 @@ mod imp {
     fn get_string(sub_key: &str, name: &str) -> io::Result<Option<String>> {
         Ok(get_value(sub_key, name, RRF_RT_REG_SZ)?.map(|bytes| {
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
                 .take_while(|&unit| unit != 0)
                 .collect();
             String::from_utf16_lossy(&units)

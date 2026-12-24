@@ -1,21 +1,34 @@
 //! 入站 TLS 配置：从 PEM 文件构建 rustls ServerConfig。
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustls::ServerConfig;
-use rustls_pemfile::{certs, private_key};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::TlsConfig;
 use crate::error::{Error, Result};
+
+/// 加密算法的实现，入站与出站共用。写明用哪一个，不依赖进程级的默认值。
+///
+/// rustls 把 ring 标成弃用，理由只有一条：它没有抗量子的密钥交换。替代品 aws-lc-rs 要
+/// 编译 C 代码，会给每个平台的构建添一套工具链，暂不换。
+#[allow(deprecated)]
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
+}
 
 /// 从配置中的 PEM 证书与私钥文件构建 [`TlsAcceptor`]。
 pub fn build_acceptor(cfg: &TlsConfig) -> Result<TlsAcceptor> {
     let certs = load_certs(&cfg.cert)?;
     let key = load_key(&cfg.key)?;
 
-    let server_cfg = ServerConfig::builder()
+    let server_cfg = ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(Error::Tls)?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(Error::Tls)?;
@@ -23,15 +36,12 @@ pub fn build_acceptor(cfg: &TlsConfig) -> Result<TlsAcceptor> {
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
 }
 
-fn load_certs(
-    path: &Path,
-) -> Result<Vec<rustls_pki_types::CertificateDer<'static>>> {
+fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let pem = std::fs::read(path).map_err(|e| Error::TlsFileRead {
         path: path.to_owned(),
         source: e,
     })?;
-    let mut cursor = std::io::Cursor::new(pem);
-    let items: Vec<_> = certs(&mut cursor)
+    let items: Vec<_> = CertificateDer::pem_slice_iter(&pem)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| Error::TlsFileRead {
             path: path.to_owned(),
@@ -43,7 +53,7 @@ fn load_certs(
     Ok(items)
 }
 
-fn load_key(path: &Path) -> Result<rustls_pki_types::PrivateKeyDer<'static>> {
+fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
     let pem = std::fs::read(path).map_err(|e| Error::TlsFileRead {
         path: path.to_owned(),
         source: e,
@@ -52,10 +62,7 @@ fn load_key(path: &Path) -> Result<rustls_pki_types::PrivateKeyDer<'static>> {
     // PKCS#8、传统 RSA（PKCS#1）与 SEC1（`BEGIN EC PRIVATE KEY`）都认，取文件里的第一把。
     // 只认前两种的话，`openssl ecparam -genkey`、acme.sh 签出的 ECC 私钥都会被当成没有私钥。
     // PEM 本身写坏了（缺结尾行之类）同样报「没有私钥」：对用户来说是同一件事。
-    match private_key(&mut std::io::Cursor::new(&pem)) {
-        Ok(Some(key)) => Ok(key),
-        Ok(None) | Err(_) => Err(Error::TlsNoKey(path.to_owned())),
-    }
+    PrivateKeyDer::from_pem_slice(&pem).map_err(|_| Error::TlsNoKey(path.to_owned()))
 }
 
 #[cfg(test)]

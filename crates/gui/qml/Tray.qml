@@ -15,8 +15,8 @@
 //
 //     显示主窗口
 //     ──────────
-//     规则 · 运行中 1 / 3 ▸     ← 子菜单：每条规则一项，勾选即「启用」开关
-//     全部启用 / 全部停止
+//     规则 · 运行中 1 / 3 ▸     ← 子菜单：每条规则一项，勾上即启动，去掉即停止
+//     全部启动 / 全部停止
 //     ──────────
 //     日志 · info ▸           ← 子菜单：[✓] 启用日志、各级别
 //     ──────────
@@ -43,9 +43,9 @@ SystemTrayIcon {
 
     /// 菜单里的规则：`{id, name, enabled, status}` 数组，取自 bridge.ruleMenuJson()。
     ///
-    /// 不拿主窗口的 RuleModel 当数据源：它为了刷新流量每两秒整表重置一次，
-    /// 菜单项会跟着销毁重建，菜单开着时可能闪动甚至被系统收起。这里只在规则的
-    /// 名字、开关或状态真变了的时候才换数据。
+    /// 不拿主窗口的 RuleModel 当数据源：它每两秒刷新一次流量，菜单项会跟着反复更新，
+    /// 菜单开着时可能闪动甚至被系统收起。这里只在规则的名字、开关或状态真变了的时候
+    /// 才换数据。
     property var rules: []
     property string rulesJson: ""
 
@@ -58,6 +58,9 @@ SystemTrayIcon {
         if (json === rulesJson)
             return
         rulesJson = json
+        // 先清空再赋值，逼菜单项全部重建：新 Qt 的 Instantiator 认出数据没变就不动它们，
+        // 而被点过的那项勾选已经翻转，操作没成时得靠重建恢复原状。
+        rules = []
         rules = JSON.parse(json)
     }
 
@@ -71,7 +74,9 @@ SystemTrayIcon {
         logSwitch.checked = bridge.loggingEnabled
         for (var i = 0; i < levelItems.count; i++) {
             var item = levelItems.objectAt(i)
-            item.checked = item.level === bridge.logLevel
+            // Instantiator 还在逐个创建时，后面的几项尚不存在。
+            if (item)
+                item.checked = item.level === bridge.logLevel
         }
     }
 
@@ -79,8 +84,8 @@ SystemTrayIcon {
     /// 规则名里的 `&` 要双写。
     function menuText(text) { return text.replace(/&/g, "&&") }
 
-    // Linux 上没有托盘协议时 available 为 false，此时不显示，
-    // 由主窗口按 trayAvailable 提示一次「关闭窗口即退出」。
+    // Linux 上没有托盘协议时 available 为 false，此时不显示。它在本对象的一生中不会变，
+    // 主窗口会按 trayAvailable 隔一阵重建一次再看。
     visible: available
 
     icon.source: runningCount > 0
@@ -134,11 +139,13 @@ SystemTrayIcon {
 
         MenuItem {
             text: root.t("gui.start_all")
+            enabled: root.rules.length > 0
             onTriggered: if (root.bridge) root.bridge.startAll()
         }
 
         MenuItem {
             text: root.t("gui.stop_all")
+            enabled: root.rules.length > 0
             onTriggered: if (root.bridge) root.bridge.stopAll()
         }
 
@@ -190,8 +197,7 @@ SystemTrayIcon {
                 required property var modelData
 
                 checkable: true
-                // 勾选跟规则卡片上的「启用」开关是同一个：打开即启动，关上即停止。
-                // 取的是配置里存下的开关，重启后照旧；配置里没写的规则算未启用。
+                // 勾选跟规则卡片上的「启动」「停止」是同一个开关。
                 checked: modelData.enabled
                 // 启动中的规则等它有个结果再说，免得连点两下叠出两次操作。
                 enabled: modelData.status !== "starting"

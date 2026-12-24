@@ -9,6 +9,8 @@ TextField {
 
     Theme { id: theme }
 
+    KeepVisible { target: root }
+
     implicitHeight: theme.controlHeight
     leftPadding: 10
     rightPadding: 10

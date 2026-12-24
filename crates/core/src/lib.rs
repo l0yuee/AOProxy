@@ -9,14 +9,16 @@ pub mod autostart;
 pub mod config;
 pub mod engine;
 pub mod error;
+pub mod format;
 pub mod i18n;
 pub mod log;
+pub mod percent;
 pub mod status;
 
 pub use config::{
     AppConfig, AuthConfig, AuthKind, Config, LogLevel, Mode, Rule, TlsConfig, Upstream, UpstreamKind,
 };
-pub use engine::{Engine, RuleState, RuleStatus};
+pub use engine::{Engine, RuleStatus, Switched};
 pub use error::{Error, Result};
 pub use i18n::Language;
 pub use log::{LogBuffer, LogEntry};

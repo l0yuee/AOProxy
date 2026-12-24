@@ -30,6 +30,10 @@ Item {
     property var chosenLanguage: null
     /// 配置文件那一栏的错误，空串表示没有。
     property string pathError: ""
+    /// 换成功之后的一句回话，空串表示没有。
+    property string pathNotice: ""
+    /// 刚点过「应用」，等 configChanged 来报完成；到时要说的那句话的词条键。
+    property string applying: ""
 
     readonly property var levels: ["error", "warn", "info", "debug", "trace"]
 
@@ -66,26 +70,55 @@ Item {
         autostartBox.checked = bridge.autostartSupported && bridge.autostartEnabled()
         pathField.text = bridge.configPath
         pathError = ""
+        pathNotice = applying !== "" ? t(applying) : ""
+        applying = ""
         loading = false
     }
 
-    /// 字段名必须与 AppConfig 完全一致：那边是 deny_unknown_fields，
-    /// 多一个键、少一个键都会被整份拒掉。
+    /// 在当前的设置上只改本页管的几项，本页不认识的原样留着。
     function apply() {
         if (loading || !bridge) return
-        bridge.saveAppConfig(JSON.stringify({
-            language: chosenLanguage,
-            logging_enabled: logBox.checked,
-            log_level: levels[levelBox.currentIndex],
-            minimize_to_tray: trayBox.checked
-        }))
+        var cfg = JSON.parse(bridge.appConfigJson())
+        cfg.language = chosenLanguage
+        cfg.logging_enabled = logBox.checked
+        cfg.log_level = levels[levelBox.currentIndex]
+        cfg.minimize_to_tray = trayBox.checked
+        bridge.saveAppConfig(JSON.stringify(cfg))
     }
 
-    /// 换配置文件。路径或文件本身的问题当场返回、显示在输入框下面；
-    /// 切换完成后 bridge 发 configChanged，整页重读。
+    /// 换配置文件。会换掉整套规则、可能中断正在用的连接，所以先问一声；
+    /// 重新载入当前文件则直接做。
     function applyPath(path) {
         if (!bridge) return
+        path = path.trim()
+        pathNotice = ""
+        if (path === bridge.configPath && bridge.configPathExists(path)) {
+            commitPath(path)
+            return
+        }
+        pathDialog.path = path
+        pathDialog.message = tf(bridge.configPathExists(path) ? "gui.config_switch_confirm"
+                                                              : "gui.config_create_confirm",
+                                { path: path })
+        pathDialog.open()
+    }
+
+    /// 路径或文件本身的问题当场返回、显示在输入框下面；切换完成后 bridge 发
+    /// configChanged，整页重读。
+    function commitPath(path) {
+        applying = bridge.configPathExists(path) ? "gui.config_applied" : "gui.config_created"
         pathError = bridge.applyConfigPath(path)
+        if (pathError !== "")
+            applying = ""
+    }
+
+    ConfirmDialog {
+        id: pathDialog
+        property string path: ""
+        bridge: root.bridge
+        acceptText: root.t("gui.apply")
+        acceptVariant: "primary"
+        onAccepted: root.commitPath(path)
     }
 
     Component.onCompleted: load()
@@ -237,7 +270,10 @@ Item {
                     id: pathField
                     Layout.fillWidth: true
                     onAccepted: root.applyPath(text)
-                    onTextEdited: root.pathError = ""
+                    onTextEdited: {
+                        root.pathError = ""
+                        root.pathNotice = ""
+                    }
                 }
                 ActionButton {
                     text: root.t("gui.browse")
@@ -259,14 +295,14 @@ Item {
             RowLayout {
                 readonly property bool custom: root.bridge !== null
                                                && root.bridge.configPath !== root.bridge.defaultConfigPath
-                visible: root.pathError !== "" || custom
+                visible: root.pathError !== "" || root.pathNotice !== "" || custom
                 spacing: theme.gap
                 Layout.fillWidth: true
                 Layout.leftMargin: pathRow.labelWidth + theme.gap
 
                 Text {
-                    text: root.pathError
-                    color: theme.danger
+                    text: root.pathError !== "" ? root.pathError : root.pathNotice
+                    color: root.pathError !== "" ? theme.danger : theme.success
                     font.pixelSize: theme.fontSmall
                     wrapMode: Text.WordWrap
                     Layout.fillWidth: true

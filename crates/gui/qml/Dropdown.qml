@@ -11,6 +11,7 @@ ComboBox {
     property var labels: null
 
     Theme { id: theme }
+    KeepVisible { target: root }
 
     implicitHeight: theme.controlHeight
     font.pixelSize: theme.fontBody

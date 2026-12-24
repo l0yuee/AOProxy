@@ -100,6 +100,7 @@ pub fn init(enabled: bool, level: LogLevel, buffer: Option<Arc<LogBuffer>>) {
     let colored = std::io::IsTerminal::is_terminal(&std::io::stderr());
 
     let fmt_layer = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr) // 默认是 stdout
         .with_ansi(colored)
         .event_format(CliFormat {
             timer: LocalTime::new(
@@ -112,16 +113,22 @@ pub fn init(enabled: bool, level: LogLevel, buffer: Option<Arc<LogBuffer>>) {
         let buffer_layer = GuiLayer { buffer: buf };
         tracing_subscriber::registry()
             .with(filter_layer)
-            .with(fmt_layer.with_filter(LevelFilter::TRACE))
-            .with(buffer_layer.with_filter(LevelFilter::TRACE))
+            .with(fmt_layer.with_filter(own_events()))
+            .with(buffer_layer.with_filter(own_events()))
             .init();
     } else {
         // CLI 模式：只写 stderr
         tracing_subscriber::registry()
             .with(filter_layer)
-            .with(fmt_layer)
+            .with(fmt_layer.with_filter(own_events()))
             .init();
     }
+}
+
+/// 只留本程序自己的日志。依赖库（rustls、hyper）在 debug / trace 级别下每个请求吐出上百行
+/// 内部状态，自己的那几行全被淹掉；它们会打印什么也不由我们控制，谈不上保证不含凭据。
+fn own_events<S>() -> impl tracing_subscriber::layer::Filter<S> {
+    tracing_subscriber::filter::filter_fn(|meta| meta.target().starts_with("aoproxy"))
 }
 
 // ─────────────── CLI 行格式 ───────────────
@@ -217,6 +224,8 @@ impl EntryLevel {
 /// 单条日志记录。
 #[derive(Debug, Clone)]
 pub struct LogEntry {
+    /// 递增序号，由 [`LogBuffer::push`] 填。界面据此判断哪些是新来的、哪些已被挤掉。
+    pub seq: u64,
     /// 日志级别。
     pub level: EntryLevel,
     /// 规则 ID（若该条日志来自某条规则）。
@@ -227,7 +236,7 @@ pub struct LogEntry {
     pub timestamp: String,
 }
 
-/// 固定容量的环形日志缓冲，容量由`MAX`常量决定。
+/// 固定容量的环形日志缓冲，容量由 [`LOG_BUFFER_CAPACITY`] 决定。
 /// 满时丢弃最旧的记录。线程安全，GUI 可以在主线程之外写入。
 #[derive(Debug)]
 pub struct LogBuffer {
@@ -241,6 +250,7 @@ const LOG_BUFFER_CAPACITY: usize = 2000;
 #[derive(Debug)]
 struct LogBufferInner {
     entries: std::collections::VecDeque<LogEntry>,
+    next_seq: u64,
 }
 
 impl LogBuffer {
@@ -250,6 +260,7 @@ impl LogBuffer {
         let buf = Arc::new(Self {
             inner: Mutex::new(LogBufferInner {
                 entries: std::collections::VecDeque::with_capacity(LOG_BUFFER_CAPACITY),
+                next_seq: 0,
             }),
             sender: tx,
         });
@@ -257,8 +268,10 @@ impl LogBuffer {
     }
 
     /// 追加一条记录。
-    pub fn push(&self, entry: LogEntry) {
+    pub fn push(&self, mut entry: LogEntry) {
         let mut inner = self.inner.lock();
+        entry.seq = inner.next_seq;
+        inner.next_seq += 1;
         if inner.entries.len() >= LOG_BUFFER_CAPACITY {
             inner.entries.pop_front();
         }
@@ -308,13 +321,10 @@ where
         let mut visitor = FieldVisitor::default();
         event.record(&mut visitor);
 
-        let timestamp = {
-            let now = time::OffsetDateTime::now_local()
-                .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
-            format!("{:02}:{:02}:{:02}", now.hour(), now.minute(), now.second())
-        };
+        let timestamp = crate::format::clock_now();
 
         self.buffer.push(LogEntry {
+            seq: 0,
             level,
             rule_id: visitor.rule_id,
             message: visitor.message,
@@ -348,24 +358,6 @@ impl tracing::field::Visit for FieldVisitor {
     }
 }
 
-// ─────────────── 宏辅助 ───────────────
-
-/// 属于某条规则的日志，用于引擎内部。
-///
-/// ```ignore
-/// log_rule!(info, rule_id, "{msg}");
-/// log_rule!(warn, rule_id, "连接数 {}", count);
-/// ```
-///
-/// 规则 ID 只作为 `rule_id` 字段发出，正文里不再重复：CLI 的行格式与 GUI 的
-/// 日志面板都会把这个字段单独渲染成 `[id]`，正文里再带一份就成了 `[id] [id] …`。
-#[macro_export]
-macro_rules! log_rule {
-    ($level:ident, $rule_id:expr, $fmt:literal $(, $arg:expr)* $(,)?) => {
-        ::tracing::$level!(rule_id = $rule_id, $fmt $(, $arg)*)
-    };
-}
-
 // ─────────────── 单元测试 ───────────────
 
 #[cfg(test)]
@@ -374,6 +366,7 @@ mod tests {
 
     fn make_entry(level: EntryLevel, msg: &str) -> LogEntry {
         LogEntry {
+            seq: 0,
             level,
             rule_id: None,
             message: msg.to_owned(),
@@ -455,6 +448,7 @@ mod tests {
     fn rule_id_preserved_in_entry() {
         let (buf, _rx) = LogBuffer::new();
         buf.push(LogEntry {
+            seq: 0,
             level: EntryLevel::Info,
             rule_id: Some("my-rule".to_owned()),
             message: "hello".to_owned(),
@@ -543,13 +537,6 @@ mod tests {
         assert_eq!(error, "10:23:01 ERROR x\n");
         // 正文起始列相同才算对齐
         assert_eq!(warn.find('x'), error.find('x'));
-    }
-
-    /// `log_rule!` 发的日志里规则 ID 只出现一次：由行格式渲染成 `[id]`，正文不再带一份。
-    #[test]
-    fn log_rule_macro_does_not_repeat_the_rule_id() {
-        let out = render(false, || crate::log_rule!(info, "gateway", "监听 {}", "0.0.0.0:8443"));
-        assert_eq!(out, "10:23:01 INFO  [gateway] 监听 0.0.0.0:8443\n");
     }
 
     /// 重定向到文件时不能掺入转义序列，否则日志文件满屏 `ESC[32m`。

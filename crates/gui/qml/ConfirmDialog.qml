@@ -29,6 +29,8 @@ Dialog {
     width: Math.min(420, Math.max(300, (parent ? parent.width : 420) - 64))
     padding: theme.pad
     closePolicy: Popup.CloseOnEscape
+    // 默认焦点放在「取消」上：这里问的多半不可逆，顺手一按回车不该就做了。
+    onOpened: rejectButton.forceActiveFocus(Qt.TabFocusReason)
 
     background: Rectangle {
         color: theme.surface
@@ -57,6 +59,7 @@ Dialog {
             Item { Layout.fillWidth: true }
 
             ActionButton {
+                id: rejectButton
                 text: root.rejectText
                 onClicked: root.reject()
             }
