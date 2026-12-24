@@ -1098,6 +1098,11 @@ async fn early_reply_survives_a_long_upload() {
             // 只读一点就走，剩下的由代理替客户端读掉。
             let _ = s.read(&mut [0u8; 1024]).await;
             let _ = s.shutdown().await;
+            // 没读完就关，对方收到的是重置。Windows 收到重置会丢掉已经到了、还没被读走的
+            // 数据，代理再快也未必赶得上，所以给它一点时间；Linux 会留着，不必等。
+            if cfg!(windows) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
         }
     });
     let mut rule = base_rule(Mode::Reverse);

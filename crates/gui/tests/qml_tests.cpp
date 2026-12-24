@@ -25,6 +25,9 @@ int main(int argc, char **argv)
     // bearing on what is tested. Must happen before QApplication loads them.
     qunsetenv("QT_QPA_PLATFORMTHEME");
     qunsetenv("QT_STYLE_OVERRIDE");
+    // The style the app sets in main.rs. The platform default would test controls it
+    // never shows: on Windows those are native ones, whose scroll bars behave differently.
+    qputenv("QT_QUICK_CONTROLS_STYLE", "Basic");
     // Qt.labs.platform uses Widgets menus on platforms without native menus.
     QApplication app(argc, argv);
     NativeMenuTest setup;
