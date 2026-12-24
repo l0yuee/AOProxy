@@ -194,6 +194,35 @@ Item {
             verify(editor.visible)
         }
 
+        function inView(item) {
+            var view = editor.contentItem
+            var y = item.mapToItem(view, 0, 0).y
+            return y >= 0 && y + item.height <= view.height
+        }
+
+        /// 选了上游类型，表单马上要多出几行；还没排好版，焦点就到了最下面的输入框。
+        function test_focused_control_stays_in_view_when_the_form_grows() {
+            open(base({}))
+            wait(100)
+            var fields = all(editor.contentItem, function (i) { return i.echoMode !== undefined && i.placeholderText !== undefined }, [])
+            var last = fields[fields.length - 1]
+            var flick = editor.contentItem.contentItem
+            var before = flick.contentHeight
+            choose(combo(1), 1)
+            last.forceActiveFocus()
+            tryVerify(function () { return flick.contentHeight > before })
+            tryVerify(function () { return inView(last) })
+
+            // 用户自己滚走之后，表单再变也不拽回来。
+            flick.contentY = 0
+            before = flick.contentHeight
+            combo(2).currentIndex = 1 // 认证改为用户名密码，又多出几行
+            tryVerify(function () { return flick.contentHeight > before })
+            wait(50)
+            compare(flick.contentY, 0)
+            verify(!inView(last))
+        }
+
         /// 用 Tab 一路走下去，焦点所在的控件都得看得见。
         function test_tab_keeps_the_focused_control_in_view() {
             open(base({ upstream: { kind: "http", address: "p:1" } }))
@@ -208,8 +237,8 @@ Item {
                 if (!inForm)
                     continue
                 seen++
-                var y = item.mapToItem(view, 0, 0).y
-                verify(y >= 0 && y + item.height <= view.height, item + " at " + y)
+                // 表单刚打开时可能还没排好版，下一帧才滚到位。
+                tryVerify(function () { return inView(item) }, 2000, item + " is out of view")
             }
             verify(seen > 10)
         }
