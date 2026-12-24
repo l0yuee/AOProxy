@@ -4,12 +4,18 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # 依赖的安全公告随时会有，代码没动也要查。
+    - cron: "0 3 * * 1"
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  # clippy 每个新版本都会多出几条规则，跟着 stable 走的话，没人动过的代码也会突然不过。
+  # 要升级时连同代码一起改。
+  CLIPPY_TOOLCHAIN: 1.97.0
 
 jobs:
   core:
@@ -20,10 +26,13 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup component add clippy
+      - uses: actions/checkout@v7
       - run: cargo test --locked -p aoproxy-core -p aoproxy
-      - run: cargo clippy --locked -p aoproxy-core -p aoproxy --all-targets -- -D warnings
+      - name: Clippy
+        shell: bash
+        run: |
+          rustup toolchain install "$CLIPPY_TOOLCHAIN" --profile minimal --component clippy
+          cargo "+$CLIPPY_TOOLCHAIN" clippy --locked -p aoproxy-core -p aoproxy --all-targets -- -D warnings
 
   gui:
     name: GUI (Linux)
@@ -31,20 +40,52 @@ jobs:
     env:
       QMAKE: /usr/bin/qmake6
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Qt
         run: |
           sudo apt-get update
           sudo apt-get install -y lld qt6-base-dev qt6-declarative-dev \
-            qml6-module-qtquick-controls qml6-module-qtquick-layouts \
-            qml6-module-qtquick-window qml6-module-qtquick-templates \
-            qml6-module-qtqml-workerscript qml6-module-qt-labs-platform \
-            qml6-module-qtquick-dialogs qml6-module-qttest
+            qml6-module-qtqml qml6-module-qtqml-models qml6-module-qtqml-workerscript \
+            qml6-module-qtquick qml6-module-qtquick-window \
+            qml6-module-qtquick-controls qml6-module-qtquick-templates \
+            qml6-module-qtquick-layouts qml6-module-qt-labs-platform \
+            qml6-module-qtquick-dialogs qml6-module-qt-labs-folderlistmodel \
+            qml6-module-qttest
       - run: cargo build --locked -p aoproxy-gui
       - run: cargo test --locked -p aoproxy-gui
-      - name: Tray menu tests
+      - name: Clippy
+        run: |
+          rustup toolchain install "$CLIPPY_TOOLCHAIN" --profile minimal --component clippy
+          cargo "+$CLIPPY_TOOLCHAIN" clippy --locked -p aoproxy-gui --all-targets -- -D warnings
+      - name: QML tests
         run: |
           mkdir -p target/qml-tests && cd target/qml-tests
           qmake6 "$GITHUB_WORKSPACE/crates/gui/tests/qml_tests.pro"
           make
           ./aoproxy-qml-tests -platform offscreen -input "$GITHUB_WORKSPACE/crates/gui/tests"
+
+  gui-windows:
+    name: GUI (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --locked -p aoproxy-gui
+      - name: Qt is deployed next to the executable
+        run: |
+          foreach ($file in 'Qt6Core.dll', 'platforms/qwindows.dll', 'qml/QtQuick/qmldir') {
+            if (-not (Test-Path "target/debug/$file")) { throw "target/debug/$file is missing" }
+          }
+      - name: Rust tests
+        run: |
+          $env:PATH = (Resolve-Path third_party/qt/bin).Path + ';' + $env:PATH
+          cargo test --locked -p aoproxy-gui
+      - name: QML tests
+        run: tools/test-qml.ps1
+
+  audit:
+    name: Security advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit

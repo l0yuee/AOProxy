@@ -28,6 +28,7 @@ Button {
     readonly property color fill: variant === "danger" ? theme.dangerFill : theme.accentFill
 
     Theme { id: theme }
+    KeepVisible { target: root }
 
     implicitHeight: compact ? theme.controlHeightSmall : theme.controlHeight
     // 横向留白跟着高度走，免得紧凑按钮显得又矮又宽。

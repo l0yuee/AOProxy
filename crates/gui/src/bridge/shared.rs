@@ -34,14 +34,12 @@ static SHOW_RX: Mutex<Option<Receiver<()>>> = Mutex::new(None);
 pub struct Launch {
     /// 这次启动用的配置文件。之后在设置页换了文件，以 `AppBridge.configPath` 为准。
     pub config_path: PathBuf,
-    /// 平台默认的配置文件位置，设置页「恢复默认」用。
+    /// 平台默认的配置文件位置，设置页「改回默认位置」用。
     pub default_config_path: PathBuf,
     /// 这次是开机自启拉起来的（命令行带了 `--autostart`）。
     pub launched_at_login: bool,
     /// 配置没能读出来的原因，此时没有引擎。界面一直显示它，直到换上能用的配置文件。
     pub config_error: Option<String>,
-    /// 配置读出来了但没通过校验的原因。
-    pub config_warning: Option<String>,
 }
 
 /// 由 `main` 在加载 QML 之前调用一次。重复调用会被忽略。

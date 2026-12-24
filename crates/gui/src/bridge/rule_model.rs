@@ -9,7 +9,7 @@ use std::pin::Pin;
 use cxx_qt_lib::QString;
 
 use aoproxy_core::format::format_bytes;
-use aoproxy_core::RuleStatus;
+use aoproxy_core::{i18n, RuleStatus};
 
 // ─────────────────────── 行数据 ───────────────────────
 
@@ -33,8 +33,7 @@ pub struct RuleRow {
     pub detail: String,
     /// "stopped" / "starting" / "running" / "failed"
     pub status: String,
-    /// 配置里的启用开关，与运行状态相互独立：
-    /// 启用但未启动、以及禁用却仍在运行（改了开关还没落实）都是可能的。
+    /// 规则的开关。开着却没在跑，就是没启动成，原因见 `reason`。
     pub enabled: bool,
     pub bytes_up: u64,
     pub bytes_down: u64,
@@ -42,8 +41,27 @@ pub struct RuleRow {
     pub active: u32,
     pub connections: u32,
     pub errors: u32,
+    /// 认证没通过的次数。
+    pub auth_failures: u32,
     /// 启动失败的原因，其他状态下为空。
     pub reason: String,
+    /// 最近一次转发失败的时间与原因，没有则为空。日志默认是关的，界面上得说得出来。
+    pub last_failure: String,
+    /// 能跑、但多半不是本意的设置，一行一条。
+    pub warnings: String,
+}
+
+/// 从 `old` 变到 `new` 要删哪几行、再插哪几行。删的是 `old` 里的下标，从后往前排；
+/// 插的是 `new` 里的下标，从前往后排，照这个顺序逐个做即可。
+///
+/// 留下来的规则换了先后（在外面改了文件再载入）时返回 `None`，整表重置。
+fn row_changes(old: &[RuleRow], new: &[RuleRow]) -> Option<(Vec<usize>, Vec<usize>)> {
+    let missing_from = |rows: &[RuleRow], id: &str| !rows.iter().any(|r| r.id == id);
+    let removed = (0..old.len()).rev().filter(|i| missing_from(new, &old[*i].id)).collect();
+    let inserted = (0..new.len()).filter(|i| missing_from(old, &new[*i].id)).collect();
+    let kept_old = old.iter().map(|r| &r.id).filter(|id| !missing_from(new, id));
+    let kept_new = new.iter().map(|r| &r.id).filter(|id| !missing_from(old, id));
+    kept_old.eq(kept_new).then_some((removed, inserted))
 }
 
 // ─────────────────────── Rust 状态 ───────────────────────
@@ -94,10 +112,18 @@ impl RuleModelState {
                     active: snapshot.active.max(0) as u32,
                     connections: snapshot.total as u32,
                     errors: snapshot.errors as u32,
+                    auth_failures: snapshot.auth_failures as u32,
                     reason: match status {
                         RuleStatus::Failed(reason) => reason,
                         _ => String::new(),
                     },
+                    last_failure: snapshot.last_failure.map_or_else(String::new, |f| {
+                        i18n::tr_args(
+                            "gui.last_failure",
+                            &[("time", &f.time), ("reason", &f.reason)],
+                        )
+                    }),
+                    warnings: rule.warnings().join("\n"),
                 }
             })
             .collect()
@@ -137,6 +163,11 @@ pub mod qobject {
         /// 重新从引擎拉取规则状态并通知视图。
         #[qinvokable]
         fn refresh(self: Pin<&mut RuleModel>);
+
+        /// 某条规则在第几行，没有则为 -1。
+        #[qinvokable]
+        #[cxx_name = "rowOf"]
+        fn row_of(self: &RuleModel, id: &QString) -> i32;
     }
 
     // ── QAbstractListModel 虚函数重写 ──
@@ -155,8 +186,24 @@ pub mod qobject {
         fn role_names(self: &RuleModel) -> QHash_i32_QByteArray;
     }
 
-    // ── 从基类继承的模型重置通知 ──
+    // ── 从基类继承的增删行与重置通知 ──
     unsafe extern "RustQt" {
+        #[inherit]
+        #[cxx_name = "beginInsertRows"]
+        fn begin_insert_rows(self: Pin<&mut RuleModel>, parent: &QModelIndex, first: i32, last: i32);
+
+        #[inherit]
+        #[cxx_name = "endInsertRows"]
+        fn end_insert_rows(self: Pin<&mut RuleModel>);
+
+        #[inherit]
+        #[cxx_name = "beginRemoveRows"]
+        fn begin_remove_rows(self: Pin<&mut RuleModel>, parent: &QModelIndex, first: i32, last: i32);
+
+        #[inherit]
+        #[cxx_name = "endRemoveRows"]
+        fn end_remove_rows(self: Pin<&mut RuleModel>);
+
         #[inherit]
         #[cxx_name = "beginResetModel"]
         fn begin_reset_model(self: Pin<&mut RuleModel>);
@@ -186,7 +233,7 @@ use cxx_qt::CxxQtType;
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QVariant};
 
 /// `Constructor<()>` 由 `Initialize` 的 blanket impl 提供，所以必须实现它。
-/// 引擎句柄已由 `Default` 取好，行数据等 QML 首次调用 `refresh()` 时再拉。
+/// 行数据等 QML 首次调用 `refresh()` 时再拉。
 impl cxx_qt::Initialize for qobject::RuleModel {
     fn initialize(self: Pin<&mut Self>) {}
 }
@@ -205,35 +252,53 @@ mod role {
     pub const ENABLED: i32 = 9;
     pub const REASON: i32 = 10;
     pub const ACTIVE: i32 = 11;
+    pub const AUTH_FAILURES: i32 = 12;
+    pub const LAST_FAILURE: i32 = 13;
+    pub const WARNINGS: i32 = 14;
 }
 
 impl qobject::RuleModel {
-    /// 流量每两秒刷新一次。规则还是那几条时只通知数据变了：整表重置会把卡片全部销毁
-    /// 重建，列表跳回顶部，正按下去的按钮、键盘焦点也都丢了。
+    /// 流量每两秒刷新一次。只通知真正变了的部分：整表重置会把卡片全部销毁重建，列表跳回
+    /// 顶部，正按下去的按钮、键盘焦点也都丢了。
     fn refresh(mut self: Pin<&mut Self>) {
         let rows = RuleModelState::current_rows();
         let old = &self.as_ref().rows;
         if *old == rows {
             return;
         }
-        let same_rules =
-            old.len() == rows.len() && old.iter().zip(&rows).all(|(a, b)| a.id == b.id);
-        if same_rules {
+        let parent = QModelIndex::default();
+        if let Some((removed, inserted)) = row_changes(old, &rows) {
+            for i in removed {
+                self.as_mut().begin_remove_rows(&parent, i as i32, i as i32);
+                self.as_mut().rust_mut().rows.remove(i);
+                self.as_mut().end_remove_rows();
+            }
+            for i in inserted {
+                self.as_mut().begin_insert_rows(&parent, i as i32, i as i32);
+                self.as_mut().rust_mut().rows.insert(i, rows[i].clone());
+                self.as_mut().end_insert_rows();
+            }
+            let count = rows.len() as i32;
             self.as_mut().rust_mut().rows = rows;
-            let parent = QModelIndex::default();
-            let first = self.as_ref().index(0, 0, &parent);
-            let last = self.as_ref().index(self.as_ref().rows.len() as i32 - 1, 0, &parent);
-            // 角色列表留空表示全部。
-            self.data_changed(&first, &last, &QList::default());
-            return;
+            if count > 0 {
+                let first = self.as_ref().index(0, 0, &parent);
+                let last = self.as_ref().index(count - 1, 0, &parent);
+                // 角色列表留空表示全部。
+                self.as_mut().data_changed(&first, &last, &QList::default());
+            }
+        } else {
+            self.as_mut().begin_reset_model();
+            self.as_mut().rust_mut().rows = rows;
+            self.as_mut().end_reset_model();
         }
-        self.as_mut().begin_reset_model();
-        self.as_mut().rust_mut().rows = rows;
-        self.as_mut().end_reset_model();
-        // 放在重置之后：属性变更信号会触发 QML 侧的绑定重算，
-        // 此时行数据必须已经是新的。
+        // 放在最后：属性变更信号会触发 QML 侧的绑定重算，此时行数据必须已经是新的。
         let count = self.as_ref().rows.len() as i32;
         self.set_count(count);
+    }
+
+    fn row_of(&self, id: &QString) -> i32 {
+        let id = id.to_string();
+        self.rust().rows.iter().position(|r| r.id == id).map_or(-1, |i| i as i32)
     }
 }
 
@@ -267,6 +332,9 @@ impl qobject::RuleModel {
             role::ENABLED => QVariant::from(&r.enabled),
             role::REASON => QVariant::from(&QString::from(r.reason.as_str())),
             role::ACTIVE => QVariant::from(&r.active),
+            role::AUTH_FAILURES => QVariant::from(&r.auth_failures),
+            role::LAST_FAILURE => QVariant::from(&QString::from(r.last_failure.as_str())),
+            role::WARNINGS => QVariant::from(&QString::from(r.warnings.as_str())),
             _ => QVariant::default(),
         }
     }
@@ -286,6 +354,38 @@ impl qobject::RuleModel {
         names.insert(role::ENABLED, QByteArray::from("display_enabled"));
         names.insert(role::REASON, QByteArray::from("display_reason"));
         names.insert(role::ACTIVE, QByteArray::from("display_active"));
+        names.insert(role::AUTH_FAILURES, QByteArray::from("display_auth_failures"));
+        names.insert(role::LAST_FAILURE, QByteArray::from("display_last_failure"));
+        names.insert(role::WARNINGS, QByteArray::from("display_warnings"));
         names
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(ids: &str) -> Vec<RuleRow> {
+        ids.chars()
+            .map(|c| RuleRow { id: c.to_string(), ..Default::default() })
+            .collect()
+    }
+
+    /// 照着给出的步骤做一遍，得到的必须正是新的那张表。
+    #[test]
+    fn row_changes_turn_the_old_list_into_the_new_one() {
+        for (old, new) in [("", "a"), ("abc", "ac"), ("ac", "abc"), ("abc", "xbyz"), ("ab", "")] {
+            let mut ids: Vec<char> = old.chars().collect();
+            let target: Vec<char> = new.chars().collect();
+            let (removed, inserted) = row_changes(&rows(old), &rows(new)).unwrap();
+            for i in removed {
+                ids.remove(i);
+            }
+            for i in inserted {
+                ids.insert(i, target[i]);
+            }
+            assert_eq!(ids, target, "{old} -> {new}");
+        }
+        assert_eq!(row_changes(&rows("abc"), &rows("cab")), None);
     }
 }

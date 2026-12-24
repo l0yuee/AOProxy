@@ -1,7 +1,7 @@
 //! 入站 TLS 配置：从 PEM 文件构建 rustls ServerConfig。
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject;
@@ -11,12 +11,24 @@ use tokio_rustls::TlsAcceptor;
 use crate::config::TlsConfig;
 use crate::error::{Error, Result};
 
+/// 加密算法的实现，入站与出站共用。写明用哪一个，不依赖进程级的默认值。
+///
+/// rustls 把 ring 标成弃用，理由只有一条：它没有抗量子的密钥交换。替代品 aws-lc-rs 要
+/// 编译 C 代码，会给每个平台的构建添一套工具链，暂不换。
+#[allow(deprecated)]
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
+}
+
 /// 从配置中的 PEM 证书与私钥文件构建 [`TlsAcceptor`]。
 pub fn build_acceptor(cfg: &TlsConfig) -> Result<TlsAcceptor> {
     let certs = load_certs(&cfg.cert)?;
     let key = load_key(&cfg.key)?;
 
-    let server_cfg = ServerConfig::builder()
+    let server_cfg = ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(Error::Tls)?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(Error::Tls)?;

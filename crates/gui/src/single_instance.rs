@@ -59,12 +59,13 @@ fn greeting() -> String {
 
 fn acquire_on(ports: &[u16], greeting: &str, show: bool) -> Acquire {
     let mut bound = Vec::new();
-    for port in ports {
+    for (index, port) in ports.iter().enumerate() {
         let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, *port);
         match TcpListener::bind(addr) {
             // 抢到了也接着看完备用端口：首实例可能因为当时第一个被占而落在后面。
             Ok(listener) => bound.push(listener),
-            Err(_) if is_primary(addr, greeting, show) => return Acquire::Secondary,
+            // 没有招呼语的旧版本只用第一个端口。
+            Err(_) if is_primary(addr, greeting, show, index == 0) => return Acquire::Secondary,
             Err(_) => {}
         }
     }
@@ -80,29 +81,38 @@ fn acquire_on(ports: &[u16], greeting: &str, show: bool) -> Acquire {
 fn spawn_accept_loop(listener: TcpListener, tx: Sender<()>, greeting: String) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else {
+            let Ok(stream) = stream else {
                 // 单次 accept 失败（如描述符用尽）不该让守卫罢工；歇一下再来，
                 // 否则错误持续期间会占满一个核。
                 std::thread::sleep(HANDSHAKE_TIMEOUT);
                 continue;
             };
-            let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
-            let _ = stream.write_all(greeting.as_bytes());
-            let mut word = [QUIET];
-            // 什么都不说的（端口扫描）不理会。旧版本的第二个实例不看招呼语，
-            // 上来就写一个换行，也当作要显示窗口。
-            let show = stream.read_exact(&mut word).is_ok() && word[0] != QUIET;
-            // 送不出去说明接收端没了（AppBridge 已销毁），循环该结束。
-            if show && tx.send(()).is_err() {
-                break;
-            }
+            // 各用一个线程：连上来却不说话的程序会一直占到时限，期间第二个实例等不到
+            // 招呼语，就会以为没有别的 AOProxy 在跑。
+            let (tx, greeting) = (tx.clone(), greeting.clone());
+            let _ = std::thread::Builder::new().spawn(move || answer(stream, &tx, &greeting));
         }
     });
 }
 
+/// 向连上来的一方报出招呼语，听它要不要显示窗口。
+fn answer(mut stream: TcpStream, tx: &Sender<()>, greeting: &str) {
+    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+    let _ = stream.write_all(greeting.as_bytes());
+    let mut word = [QUIET];
+    // 什么都不说的（端口扫描）不理会。旧版本的第二个实例不看招呼语，
+    // 上来就写一个换行，也当作要显示窗口。
+    if stream.read_exact(&mut word).is_ok() && word[0] != QUIET {
+        let _ = tx.send(());
+    }
+}
+
 /// 占着 `addr` 的是不是本用户的 AOProxy。是的话把 `show` 的意思转达过去。
-fn is_primary(addr: SocketAddrV4, greeting: &str, show: bool) -> bool {
+///
+/// `legacy` 为真时，一声不吭就关掉连接的也算：没有招呼语的旧版本就是这样，
+/// 它已经把窗口显示出来了。
+fn is_primary(addr: SocketAddrV4, greeting: &str, show: bool, legacy: bool) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&addr.into(), HANDSHAKE_TIMEOUT) else {
         return false;
     };
@@ -113,8 +123,7 @@ fn is_primary(addr: SocketAddrV4, greeting: &str, show: bool) -> bool {
     let mut chunk = [0u8; 64];
     while seen.len() < greeting.len() {
         match stream.read(&mut chunk) {
-            // 一声不吭就关掉连接：没有招呼语的旧版本就是这样，它已经把窗口显示出来了。
-            Ok(0) => return seen.is_empty(),
+            Ok(0) => return legacy && seen.is_empty(),
             Ok(n) => seen.extend_from_slice(&chunk[..n]),
             Err(_) => return false,
         }
@@ -159,6 +168,16 @@ mod tests {
         let foreign = TcpListener::bind("127.0.0.1:0").unwrap();
         let ports = [foreign.local_addr().unwrap().port(), free_ports()[0]];
         let _rx = primary(acquire_on(&ports, "me\n", true));
+        assert!(matches!(acquire_on(&ports, "me\n", true), Acquire::Secondary));
+    }
+
+    /// 有程序连着守卫端口不说话时，第二个实例照样要认得出首实例。
+    #[test]
+    fn silent_connections_do_not_hide_the_first_instance() {
+        let ports = free_ports();
+        let _rx = primary(acquire_on(&ports, "me\n", true));
+        let _silent: Vec<_> =
+            (0..4).map(|_| TcpStream::connect(("127.0.0.1", ports[0])).unwrap()).collect();
         assert!(matches!(acquire_on(&ports, "me\n", true), Acquire::Secondary));
     }
 

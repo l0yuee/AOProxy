@@ -5,6 +5,8 @@
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
+use parking_lot::Mutex;
+
 use crate::engine::counter::ByteCounters;
 
 /// 单条规则的运行期统计计数器。
@@ -20,9 +22,20 @@ pub struct Stats {
     errors: AtomicU64,
     /// 认证失败次数（Basic / SOCKS5 用户名密码 / 路径令牌均计入）。
     auth_failures: AtomicU64,
+    /// 最近一次转发失败。日志可能没开，界面仍要说得出「错误 3」是什么错。
+    last_failure: Mutex<Option<Failure>>,
 }
 
-/// [`Stats`] 的只读快照，所有字段均为普通整数，可安全 `Clone` 与跨线程传递。
+/// 一次转发失败。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// 发生的时刻，本地时间 `HH:MM:SS`。
+    pub time: String,
+    /// 面向用户的原因（按当时的界面语言）。
+    pub reason: String,
+}
+
+/// [`Stats`] 的只读快照，可安全 `Clone` 与跨线程传递。
 #[derive(Debug, Clone, Default)]
 pub struct StatsSnapshot {
     pub active: i64,
@@ -31,6 +44,7 @@ pub struct StatsSnapshot {
     pub bytes_down: u64,
     pub errors: u64,
     pub auth_failures: u64,
+    pub last_failure: Option<Failure>,
 }
 
 impl Stats {
@@ -60,6 +74,20 @@ impl Stats {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// 记录一次转发失败，连同原因。
+    pub(crate) fn record_failure(&self, reason: String) {
+        self.error();
+        *self.last_failure.lock() = Some(Failure {
+            time: crate::format::clock_now(),
+            reason,
+        });
+    }
+
+    /// 规则重新启动后，上一次运行的失败原因不再说明问题。
+    pub(crate) fn clear_failure(&self) {
+        *self.last_failure.lock() = None;
+    }
+
     /// 记录一次认证失败。
     pub fn auth_fail(&self) {
         self.auth_failures.fetch_add(1, Ordering::Relaxed);
@@ -75,6 +103,7 @@ impl Stats {
             bytes_down,
             errors: self.errors.load(Ordering::Relaxed),
             auth_failures: self.auth_failures.load(Ordering::Relaxed),
+            last_failure: self.last_failure.lock().clone(),
         }
     }
 }

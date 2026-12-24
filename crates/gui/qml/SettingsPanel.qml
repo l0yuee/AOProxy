@@ -32,8 +32,8 @@ Item {
     property string pathError: ""
     /// 换成功之后的一句回话，空串表示没有。
     property string pathNotice: ""
-    /// 刚点过「应用」，等 configChanged 来报完成。
-    property bool applying: false
+    /// 刚点过「应用」，等 configChanged 来报完成；到时要说的那句话的词条键。
+    property string applying: ""
 
     readonly property var levels: ["error", "warn", "info", "debug", "trace"]
 
@@ -70,21 +70,20 @@ Item {
         autostartBox.checked = bridge.autostartSupported && bridge.autostartEnabled()
         pathField.text = bridge.configPath
         pathError = ""
-        pathNotice = applying ? t("gui.config_applied") : ""
-        applying = false
+        pathNotice = applying !== "" ? t(applying) : ""
+        applying = ""
         loading = false
     }
 
-    /// 字段名必须与 AppConfig 完全一致：那边是 deny_unknown_fields，
-    /// 多一个键、少一个键都会被整份拒掉。
+    /// 在当前的设置上只改本页管的几项，本页不认识的原样留着。
     function apply() {
         if (loading || !bridge) return
-        bridge.saveAppConfig(JSON.stringify({
-            language: chosenLanguage,
-            logging_enabled: logBox.checked,
-            log_level: levels[levelBox.currentIndex],
-            minimize_to_tray: trayBox.checked
-        }))
+        var cfg = JSON.parse(bridge.appConfigJson())
+        cfg.language = chosenLanguage
+        cfg.logging_enabled = logBox.checked
+        cfg.log_level = levels[levelBox.currentIndex]
+        cfg.minimize_to_tray = trayBox.checked
+        bridge.saveAppConfig(JSON.stringify(cfg))
     }
 
     /// 换配置文件。会换掉整套规则、可能中断正在用的连接，所以先问一声；
@@ -107,10 +106,10 @@ Item {
     /// 路径或文件本身的问题当场返回、显示在输入框下面；切换完成后 bridge 发
     /// configChanged，整页重读。
     function commitPath(path) {
-        applying = true
+        applying = bridge.configPathExists(path) ? "gui.config_applied" : "gui.config_created"
         pathError = bridge.applyConfigPath(path)
         if (pathError !== "")
-            applying = false
+            applying = ""
     }
 
     ConfirmDialog {

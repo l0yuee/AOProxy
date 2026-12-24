@@ -10,17 +10,18 @@
 //! 这里不碰 `Authorization`、`x-api-key`、`anthropic-*`、`openai-*` 等头，
 //! 它们原样透传，也从不写进日志。
 
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{CONNECTION, UPGRADE};
+use http::header::{CONNECTION, CONTENT_LENGTH, EXPECT, TRANSFER_ENCODING, UPGRADE};
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderValue, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use hyper::service::service_fn;
 use hyper::upgrade::OnUpgrade;
 use hyper::Request;
@@ -59,9 +60,73 @@ pub enum TunnelPeer {
     Upgrade(OnUpgrade),
 }
 
-/// 服务函数与连接任务之间交接隧道的槽位。一条连接升级之后就不再有下一个请求，
-/// 所以至多装一条。
-pub type TunnelSlot = Arc<Mutex<Option<Tunnel>>>;
+/// 一条入站连接的处理上下文，这条连接上的各个请求共用。
+#[derive(Clone)]
+pub struct Session {
+    pub rule: Arc<Rule>,
+    pub stats: Arc<Stats>,
+    pub peer_addr: SocketAddr,
+    /// 触发即表示规则已停止、改动或删除：不再接新活，正在传的响应传完。
+    pub cancel: CancellationToken,
+    /// 触发即切断隧道。只在规则被关掉或删除时触发，改动规则不会。
+    pub cut: CancellationToken,
+    /// 请求处理函数留给连接任务接手的隧道。一条连接升级之后就不再有下一个请求，
+    /// 所以至多装一条。
+    tunnel: Arc<Mutex<Option<Tunnel>>>,
+}
+
+impl Session {
+    pub fn new(
+        rule: Arc<Rule>,
+        stats: Arc<Stats>,
+        peer_addr: SocketAddr,
+        cancel: CancellationToken,
+        cut: CancellationToken,
+    ) -> Self {
+        Self {
+            rule,
+            stats,
+            peer_addr,
+            cancel,
+            cut,
+            tunnel: Arc::default(),
+        }
+    }
+
+    /// 200 / 101 发出去之前 hyper 不会交出连接，隧道先存着，由 [`serve_connection`] 接手。
+    pub fn set_tunnel(&self, tunnel: Tunnel) {
+        *self.tunnel.lock() = Some(tunnel);
+    }
+
+    /// 记一次转发失败：计数、留给界面显示、写日志。
+    pub fn fail(&self, reason: String) {
+        tracing::warn!(rule_id = %self.rule.id, "{reason}");
+        self.stats.record_failure(reason);
+    }
+
+    /// 拨通目标，失败已经记过。规则在此期间停止则返回 `Err(None)`：请求还没送出去，
+    /// 不必为它拖着不退出，目标或上游连不上时那一拖就是半分钟。
+    pub async fn dial(
+        &self,
+        host: &str,
+        port: u16,
+        use_tls: bool,
+    ) -> Result<UpstreamConn, Option<Error>> {
+        let dialing = upstream::connect(&self.rule.upstream, host, port, use_tls);
+        match self.cancel.run_until_cancelled(dialing).await {
+            Some(Ok(conn)) => Ok(conn),
+            Some(Err(e)) => {
+                self.forward_failed(&join_host_port(host, port), &e.localized());
+                Err(Some(e))
+            }
+            None => Err(None),
+        }
+    }
+
+    fn forward_failed(&self, target: &str, reason: &str) {
+        self.fail(tr_args("log.upstream_failed", &[("target", target), ("reason", reason)]));
+    }
+}
 
 /// 在一条入站连接上跑 HTTP/1.1，直到连接关闭；升级成隧道的，跑到隧道关闭。
 ///
@@ -69,21 +134,18 @@ pub type TunnelSlot = Arc<Mutex<Option<Tunnel>>>;
 /// 传完就关。只停监听是不够的——客户端的长连接会一直用着旧的目标、上游与凭据。
 pub async fn serve_connection<S, H, F>(
     stream: S,
-    rule: &Arc<Rule>,
-    stats: &Arc<Stats>,
-    cancel: &CancellationToken,
+    session: &Session,
     handler: H,
 ) -> Result<(), BoxError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    H: Fn(Request<Incoming>, TunnelSlot) -> F,
+    H: Fn(Request<RequestBody>, Session) -> F,
     F: std::future::Future<Output = Response<ProxyBody>>,
 {
-    let slot = TunnelSlot::default();
     let served = AtomicBool::new(false);
     let service = service_fn(|req: Request<Incoming>| {
         served.store(true, Ordering::Relaxed);
-        let response = handler(req, Arc::clone(&slot));
+        let response = handler(RequestBody::wrap(req), session.clone());
         async move { Ok::<_, std::convert::Infallible>(response.await) }
     });
 
@@ -97,52 +159,72 @@ where
 
     let result = tokio::select! {
         result = conn.as_mut() => result,
-        _ = cancel.cancelled() => {
+        _ = session.cancel.cancelled() => {
+            // 一个完整的请求都还没来过，没有要传完的东西。等下去的话，请求头只发了一半的
+            // 连接会把退出拖到请求头超时。
+            if !served.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             conn.as_mut().graceful_shutdown();
             conn.await
         }
     };
+    let served = served.load(Ordering::Relaxed);
     match result {
         Ok(()) => {}
         // 服务过请求之后空闲到时限：正常的长连接收尾，不是错误。
-        Err(e) if e.is_timeout() && served.load(Ordering::Relaxed) => return Ok(()),
+        Err(e) if e.is_timeout() && served => return Ok(()),
+        // 响应体断在半路。客户端看到的只是回答戛然而止，得说清断在哪一头。
+        Err(e) if e.is_user() => {
+            let cause = std::error::Error::source(&e).map_or_else(|| e.to_string(), ToString::to_string);
+            session.fail(tr_args("log.response_cut", &[("reason", &cause)]));
+            return Ok(());
+        }
+        // 响应还没传完客户端就走了：取消生成、关掉终端都会这样，不算错误。
+        Err(e) if served && !e.is_parse() => {
+            tracing::debug!(rule_id = %session.rule.id, "{} left early: {e}", session.peer_addr);
+            return Ok(());
+        }
         Err(e) => return Err(e.into()),
     }
 
     // 升级后的隧道就在这条连接自己的任务里接着跑，而不是另起任务：连接的结算在本函数
     // 返回之后才做，隧道若跑在别处，活跃数会在隧道还开着的时候就归零。
-    let tunnel = slot.lock().take();
+    let tunnel = session.tunnel.lock().take();
     if let Some(tunnel) = tunnel {
-        run_tunnel(tunnel, &rule.id, stats).await;
+        run_tunnel(tunnel, session).await;
     }
     Ok(())
 }
 
 /// 等两头都交出连接，然后双向转发到隧道关闭。
-async fn run_tunnel(tunnel: Tunnel, rule_id: &str, stats: &Stats) {
+async fn run_tunnel(tunnel: Tunnel, session: &Session) {
     let failed = |e: hyper::Error| {
-        stats.error();
-        tracing::debug!(rule_id = %rule_id, "connection upgrade failed: {e}");
+        session.stats.error();
+        tracing::debug!(rule_id = %session.rule.id, "connection upgrade failed: {e}");
     };
     let mut client = match tunnel.client.await {
         Ok(upgraded) => TokioIo::new(upgraded),
         Err(e) => return failed(e),
     };
     match tunnel.upstream {
-        TunnelPeer::Conn(conn) => copy_tunnel(&mut client, conn, rule_id).await,
+        TunnelPeer::Conn(conn) => copy_tunnel(&mut client, conn, session).await,
         TunnelPeer::Upgrade(upgrade) => match upgrade.await {
-            Ok(upgraded) => copy_tunnel(&mut client, TokioIo::new(upgraded), rule_id).await,
+            Ok(upgraded) => copy_tunnel(&mut client, TokioIo::new(upgraded), session).await,
             Err(e) => failed(e),
         },
     }
 }
 
-/// 双向复制到任一端关闭，记一行日志。
+/// 双向复制到任一端关闭，或规则被关掉、删除，记一行日志。
+///
+/// 隧道里跑着什么从外面看不出来，也就等不到「这一个响应传完」：客户端的长连接能开上几个
+/// 小时，不切断的话，规则停了流量却还在走。
 ///
 /// 隧道里的字节不在这里入账：客户端连接底下就是监听器包的那层计数流，再记就重复了。
 /// `copy_bidirectional` 出错时（多半是某一端被重置）不给计数，所以在上游那一侧
 /// 套一层计数流，供日志使用。
-pub async fn copy_tunnel<A, B>(client: &mut A, upstream: B, rule_id: &str)
+pub async fn copy_tunnel<A, B>(client: &mut A, upstream: B, session: &Session)
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
@@ -150,12 +232,13 @@ where
     let start = Instant::now();
     let counters = ByteCounters::new();
     let mut upstream = CountingStream::new(upstream, counters.clone());
-    let _ = tokio::io::copy_bidirectional(client, &mut upstream).await;
+    let copying = tokio::io::copy_bidirectional(client, &mut upstream);
+    let _ = session.cut.run_until_cancelled(copying).await;
     // 计数流的「上/下」是站在被包的那一端说的：从上游读出的是隧道的下行，
     // 写进上游的才是上行，这里要对调。
     let (down, up) = counters.get();
     tracing::info!(
-        rule_id = %rule_id,
+        rule_id = %session.rule.id,
         "{}",
         tr_args(
             "log.tunnel_close",
@@ -181,37 +264,29 @@ pub struct Destination<'a> {
 
 /// 把请求转给目标，返回要回给客户端的响应。失败时回 502 / 504，不会报错。
 pub async fn forward(
-    mut req: Request<Incoming>,
+    mut req: Request<RequestBody>,
     dest: Destination<'_>,
-    rule: &Rule,
-    stats: &Stats,
-    slot: &TunnelSlot,
+    session: &Session,
 ) -> Response<ProxyBody> {
     let Destination { use_tls, host, port, path } = dest;
+    let rule_id = &session.rule.id;
+    let method = req.method().clone();
     tracing::debug!(
-        rule_id = %rule.id,
+        rule_id = %rule_id,
         "{}",
         tr_args(
             "log.request",
-            &[("method", req.method().as_str()), ("path", path_only(path))]
+            &[("method", method.as_str()), ("path", path_only(path))]
         )
     );
     let Ok(uri) = path.parse::<PathAndQuery>().map(Uri::from) else {
         return text_response(StatusCode::BAD_REQUEST, "Bad request URI");
     };
 
-    let target = join_host_port(host, port);
     let start = Instant::now();
-
-    // 先拨号再动请求：拨不通时请求体还在手里，读掉它客户端才收得到错误应答。
-    let conn = match upstream::connect(&rule.upstream, host, port, use_tls).await {
+    let conn = match session.dial(host, port, use_tls).await {
         Ok(conn) => conn,
-        Err(e) => {
-            stats.error();
-            log_upstream_failure(&rule.id, &target, &e.localized());
-            drain_body(req.into_body(), DRAIN_LIMIT).await;
-            return gateway_error(&e);
-        }
+        Err(e) => return gateway_error(e.as_ref()),
     };
 
     // WebSocket：升级首部是逐跳的，照常剥掉就成了普通 GET。客户端确实要升级时，
@@ -230,12 +305,15 @@ pub async fn forward(
     );
     parts.version = http::Version::HTTP_11;
     parts.uri = uri;
+    // GET 一类的请求带着分块的请求体时，不写明的话 hyper 当它没有请求体，内容就丢了。
+    if body.size_hint().exact().is_none() {
+        parts.headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+    }
 
     let mut resp = match exchange(conn, Request::from_parts(parts, body)).await {
         Ok(resp) => resp,
         Err(e) => {
-            stats.error();
-            log_upstream_failure(&rule.id, &target, &e.to_string());
+            session.forward_failed(&join_host_port(host, port), &e.to_string());
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "AOProxy: the target closed the connection without a valid response\n",
@@ -245,11 +323,13 @@ pub async fn forward(
 
     let is_sse = is_event_stream(resp.headers());
     tracing::info!(
-        rule_id = %rule.id,
+        rule_id = %rule_id,
         "{}",
         tr_args(
             "log.response",
             &[
+                ("method", method.as_str()),
+                ("path", path_only(path)),
                 ("status", resp.status().as_str()),
                 ("dur", &format_duration(start.elapsed())),
                 ("extra", if is_sse { " · SSE" } else { "" }),
@@ -260,13 +340,17 @@ pub async fn forward(
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
         let Some(client) = client_upgrade else {
             // 没要求升级却回 101：照抄给客户端只会让它卡住。
-            stats.error();
+            session.stats.error();
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "AOProxy: the target sent an unexpected protocol upgrade\n",
             );
         };
-        *slot.lock() = Some(Tunnel {
+        // 规则在握手途中停了：连接正在收尾，hyper 不会再升级它。
+        if session.cancel.is_cancelled() {
+            return gateway_error(None);
+        }
+        session.set_tunnel(Tunnel {
             client,
             upstream: TunnelPeer::Upgrade(hyper::upgrade::on(&mut resp)),
         });
@@ -283,8 +367,9 @@ pub async fn forward(
 /// 连接驱动任务随响应体存活；响应体被读完或丢弃后它自然结束。
 async fn exchange(
     conn: UpstreamConn,
-    req: Request<Incoming>,
+    req: Request<RequestBody>,
 ) -> Result<Response<Incoming>, hyper::Error> {
+    let conn = ReadsAfterFailedWrite { inner: conn, broken: false };
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(conn)).await?;
     tokio::spawn(async move {
@@ -296,16 +381,80 @@ async fn exchange(
     sender.send_request(req).await
 }
 
-pub fn log_upstream_failure(rule_id: &str, target: &str, reason: &str) {
-    tracing::warn!(
-        rule_id = %rule_id,
-        "{}",
-        tr_args("log.upstream_failed", &[("target", target), ("reason", reason)])
-    );
+/// 发给目标的一侧写不进去之后，照样把对方已经送来的应答读完。
+///
+/// 目标没收完请求体就回了 413 并断开时，应答和「连接被重置」几乎同时到。hyper 一遇到写错误
+/// 就收摊，那份应答读都不读就丢了，客户端只得到一个 502。所以写失败之后假装都写进去了，
+/// 成败改由读的一侧判断：连接既已断开，它马上就会读到应答、EOF 或错误。
+struct ReadsAfterFailedWrite<S> {
+    inner: S,
+    broken: bool,
 }
 
-/// 拨号失败对应的应答。正文只说是哪一类问题，不带地址：上游代理是谁不该告诉客户端。
-pub fn gateway_error(e: &Error) -> Response<ProxyBody> {
+impl<S: Unpin> ReadsAfterFailedWrite<S> {
+    /// 跑一次写操作；写坏了就记下来，此后一律当成写成了，返回 `assumed`。
+    fn attempt<T>(
+        &mut self,
+        assumed: T,
+        op: impl FnOnce(std::pin::Pin<&mut S>) -> std::task::Poll<std::io::Result<T>>,
+    ) -> std::task::Poll<std::io::Result<T>> {
+        if self.broken {
+            return std::task::Poll::Ready(Ok(assumed));
+        }
+        match op(std::pin::Pin::new(&mut self.inner)) {
+            std::task::Poll::Ready(Err(e)) => {
+                tracing::debug!("the target stopped reading the request: {e}");
+                self.broken = true;
+                std::task::Poll::Ready(Ok(assumed))
+            }
+            other => other,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ReadsAfterFailedWrite<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ReadsAfterFailedWrite<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.attempt(buf.len(), |inner| inner.poll_write(cx, buf))
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.attempt((), |inner| inner.poll_flush(cx))
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.attempt((), |inner| inner.poll_shutdown(cx))
+    }
+}
+
+/// 拨号失败对应的应答，`None` 表示规则已停。正文只说是哪一类问题，不带地址：
+/// 上游代理是谁不该告诉客户端。
+pub fn gateway_error(e: Option<&Error>) -> Response<ProxyBody> {
+    let Some(e) = e else {
+        return text_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "AOProxy: this rule was stopped or changed, please try again\n",
+        );
+    };
     let (status, body) = match e {
         Error::UpstreamTimeout { .. } => (
             StatusCode::GATEWAY_TIMEOUT,
@@ -334,24 +483,86 @@ pub fn gateway_error(e: &Error) -> Response<ProxyBody> {
 /// 出错时最多替客户端读掉多少请求体：带图片、长上下文的请求有几十 MB。
 const DRAIN_LIMIT: usize = 32 * 1024 * 1024;
 /// 没通过认证的客户端只给这么多，不值得为它搬运太多数据。
-pub const DRAIN_LIMIT_UNAUTHENTICATED: usize = 1024 * 1024;
+const DRAIN_LIMIT_UNAUTHENTICATED: usize = 1024 * 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 回错误应答之前先把请求体读掉。
+/// 客户端的请求体。没读完就被丢弃时，剩下的在后台读掉。
 ///
-/// 否则连接在客户端还在写的时候关闭，它看到的是「连接被重置」，而不是我们想告诉它的
-/// 那个状态码。限量限时，读不完就算了。
-pub async fn drain_body(mut body: Incoming, limit: usize) {
-    let drain = async {
-        let mut seen = 0;
-        while let Some(Ok(frame)) = body.frame().await {
-            seen += frame.data_ref().map_or(0, Bytes::len);
-            if seen > limit {
-                break;
-            }
+/// 应答先于请求体结束的情形很多：拨不通、认证没过、目标没收完就回了 413。此时若不再读，
+/// 连接会在客户端还在写的时候关闭，它看到的是「连接被重置」，而不是我们想告诉它的
+/// 那个状态码。放在 `Drop` 里是因为丢弃它的不只是这里的代码：目标中途断开时，
+/// 丢掉它的是 hyper。限量限时，读不完就算了。
+pub struct RequestBody {
+    inner: Option<Incoming>,
+    drain_limit: usize,
+    /// 客户端声明了 `Expect: 100-continue`，而请求体还没有被读过。此时它一个字节都不会
+    /// 发；去读等于叫它发，反倒让它白传一遍。
+    awaiting_continue: bool,
+}
+
+impl RequestBody {
+    fn wrap(req: Request<Incoming>) -> Request<Self> {
+        let awaiting_continue = header_lists(req.headers(), EXPECT, "100-continue");
+        req.map(|body| Self {
+            inner: Some(body),
+            drain_limit: DRAIN_LIMIT,
+            awaiting_continue,
+        })
+    }
+
+    /// 请求没通过认证：少读一些。
+    pub fn reject(&mut self) {
+        self.drain_limit = DRAIN_LIMIT_UNAUTHENTICATED;
+    }
+}
+
+impl Body for RequestBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, hyper::Error>>> {
+        self.awaiting_continue = false;
+        match self.inner.as_mut() {
+            Some(body) => std::pin::Pin::new(body).poll_frame(cx),
+            None => std::task::Poll::Ready(None),
         }
-    };
-    let _ = tokio::time::timeout(DRAIN_TIMEOUT, drain).await;
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.as_ref().is_none_or(Body::is_end_stream)
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.as_ref().map_or_else(Default::default, Body::size_hint)
+    }
+}
+
+impl Drop for RequestBody {
+    fn drop(&mut self) {
+        if self.awaiting_continue || self.is_end_stream() {
+            return;
+        }
+        // 进程退出、运行时正在拆除时没有地方可以 spawn，那时也不必读了。
+        let (Some(body), Ok(runtime)) =
+            (self.inner.take(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        runtime.spawn(tokio::time::timeout(DRAIN_TIMEOUT, drain(body, self.drain_limit)));
+    }
+}
+
+async fn drain(mut body: Incoming, limit: usize) {
+    let mut seen = 0;
+    while let Some(Ok(frame)) = body.frame().await {
+        seen += frame.data_ref().map_or(0, Bytes::len);
+        if seen > limit {
+            break;
+        }
+    }
 }
 
 // ─────────────── 响应构造 ───────────────
@@ -432,10 +643,17 @@ fn set_websocket_upgrade(headers: &mut HeaderMap) {
 
 /// 剥掉 hop-by-hop 头，以及 `Connection:` 里点名的扩展头。
 ///
+/// 分块传输的消息若还写着 `Content-Length`，以分块为准（RFC 9112 §6.3），那个长度也剥掉：
+/// 照抄的话，对端会按它把正文截短。
+///
 /// 用 `append` 而非 `insert`，多值头（`Set-Cookie`、`Via` 等）不会被压成一条。
 fn strip_hop_by_hop(headers: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
+    let chunked = headers.contains_key(TRANSFER_ENCODING);
     for (name, value) in headers {
+        if chunked && name == CONTENT_LENGTH {
+            continue;
+        }
         // HeaderName 本来就是小写。
         if HOP_BY_HOP.contains(&name.as_str()) || header_lists(headers, CONNECTION, name.as_str())
         {

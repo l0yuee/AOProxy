@@ -9,12 +9,11 @@
 //! 凭据比较一律走 [`ct_eq`]，避免因提前返回泄漏前缀长度。
 //! 任何情况下都不把用户名、密码或令牌写进日志。
 
-use std::net::SocketAddr;
-
 use base64::Engine as _;
 
-use crate::config::{AuthConfig, AuthKind, Rule};
-use crate::status::Stats;
+use crate::config::{AuthConfig, AuthKind};
+use crate::engine::http_relay::Session;
+use crate::percent;
 
 /// 认证结论。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,12 +34,12 @@ impl Outcome {
 }
 
 /// 记一次认证失败：计数并写日志。凭据本身绝不写。
-pub fn record_failure(rule: &Rule, stats: &Stats, peer_addr: SocketAddr) {
-    stats.auth_fail();
+pub fn record_failure(session: &Session) {
+    session.stats.auth_fail();
     tracing::warn!(
-        rule_id = %rule.id,
+        rule_id = %session.rule.id,
         "{}",
-        crate::i18n::tr_args("log.auth_failed", &[("peer", &peer_addr.to_string())])
+        crate::i18n::tr_args("log.auth_failed", &[("peer", &session.peer_addr.to_string())])
     );
 }
 
@@ -120,7 +119,10 @@ pub fn check_path_token(cfg: &AuthConfig, path: &str) -> std::result::Result<Str
         None => (rest, ""),
     };
 
-    if !ct_eq(first.as_bytes(), expected.as_bytes()) {
+    // 令牌里的 `|`、`[` 之类，有的客户端原样发，有的编码后发，两种都认。
+    let matches = ct_eq(first.as_bytes(), expected.as_bytes())
+        || percent::decode_bytes(first).is_some_and(|d| ct_eq(&d, expected.as_bytes()));
+    if !matches {
         return Err(Outcome::Invalid);
     }
 
@@ -272,6 +274,18 @@ mod tests {
         assert_eq!(check_path_token(&cfg, "/tok123?beta=true").unwrap(), "/?beta=true");
         assert_eq!(check_path_token(&cfg, "/tok123/v1?beta=true").unwrap(), "/v1?beta=true");
         assert_eq!(check_path_token(&cfg, "/tok123x?beta=true"), Err(Outcome::Invalid));
+    }
+
+    #[test]
+    fn path_token_may_arrive_percent_encoded() {
+        let mut cfg = token_cfg();
+        cfg.token = Some("a|b%41".to_owned());
+        for path in ["/a|b%41/v1", "/a%7Cb%2541/v1"] {
+            assert_eq!(check_path_token(&cfg, path).as_deref(), Ok("/v1"), "{path}");
+        }
+        for path in ["/a|bA/v1", "/a%7Cb%41/v1", "/a%7/v1"] {
+            assert_eq!(check_path_token(&cfg, path), Err(Outcome::Invalid), "{path}");
+        }
     }
 
     #[test]

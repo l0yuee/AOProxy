@@ -7,7 +7,6 @@ RowLayout {
 
     property var bridge: null
     property alias text: field.text
-    signal edited()
 
     function t(key) { return bridge ? (bridge.language, bridge.tr(key)) : "" }
 
@@ -21,7 +20,6 @@ RowLayout {
     LineInput {
         id: field
         echoMode: reveal.shown ? TextInput.Normal : TextInput.Password
-        onTextEdited: root.edited()
         Layout.fillWidth: true
     }
 

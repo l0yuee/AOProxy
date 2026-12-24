@@ -16,10 +16,13 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
 sudo apt install build-essential git
 
-git clone https://github.com/l0yuee/AOProxy.git aoproxy
+git clone --filter=blob:none --sparse https://github.com/l0yuee/AOProxy.git aoproxy
 cd aoproxy
+git sparse-checkout set assets crates .cargo
 cargo build --release -p aoproxy
 ```
+
+`--sparse` 与后面的 `sparse-checkout` 省下随仓库附带的 Windows 版 Qt（约 200 MB），服务器上用不到。
 
 `-p aoproxy` 只构建 CLI。不要用不带 `-p` 的 `cargo build --release`——那会连 GUI 一起构建，
 在没有 Qt 的服务器上必然失败。
@@ -137,7 +140,8 @@ Restart=on-failure
 RestartSec=3
 # SIGTERM 会走优雅停机：停止监听，最多等 10 秒让正在传输的响应收尾，再退出。
 TimeoutStopSec=15
-# 每条代理连接占两个描述符，默认的 1024 很容易用完。
+# 每条代理连接占两个描述符。程序启动时会自己把软上限提到硬上限，最多 65536；
+# 这一行保证硬上限够高。
 LimitNOFILE=65536
 
 # ── 加固 ──
@@ -174,7 +178,7 @@ WantedBy=multi-user.target
 退出码 1 结束，而不是空转——`Restart=on-failure` 于是会按 `RestartSec` 重试，
 `systemctl status` 也不会把一个什么都没在监听的进程显示成 `active (running)`。
 
-启用并启动：
+先按第 5 节放好证书，否则规则启动不了。然后启用并启动：
 
 ```bash
 sudo systemctl daemon-reload
@@ -187,7 +191,8 @@ systemctl status aoproxy
 ```
 INFO  AOProxy 0.1.0
 INFO  config file: /etc/aoproxy/config.toml
-INFO  [gateway] listening on 0.0.0.0:8443 · forward · TLS · …
+INFO  [gateway] listening on 0.0.0.0:8443 · forward · direct · TLS · basic auth
+INFO  1 rule(s) running, press Ctrl+C to quit
 ```
 
 日志语言跟随环境，systemd 下一般是英文；要中文就在单元里加 `Environment=LANG=zh_CN.UTF-8`。
@@ -283,7 +288,7 @@ sudo ufw allow from 203.0.113.0/24 to any port 8443 proto tcp
 journalctl -u aoproxy -f
 
 # 今天的警告与错误（日志没有带 journald 的优先级，-p err 筛不出来，只能按文字找）
-journalctl -u aoproxy --since today | grep -E " (WARN|ERROR) "
+journalctl -u aoproxy --since today | grep -E " (WARN|ERROR) |error: "
 
 # 最近 200 行
 journalctl -u aoproxy -n 200
@@ -327,14 +332,15 @@ sudo systemctl start aoproxy
 
 | 现象 | 原因与处理 |
 |---|---|
-| `Address already in use` | 端口被占。`sudo ss -tlnp \| grep 8443` 看是谁，或改 `listen` |
-| `Permission denied` 绑定失败 | 端口 < 1024 而进程非 root。加 `AmbientCapabilities=CAP_NET_BIND_SERVICE` |
+| `port 8443 is already in use` | 端口被占。`sudo ss -tlnp \| grep 8443` 看是谁，或改 `listen` |
+| `the system does not allow port 443` | 端口 < 1024 而进程非 root。加 `AmbientCapabilities=CAP_NET_BIND_SERVICE` |
+| `this computer has no address …` | `listen` 写的不是本机网卡上的地址，云主机的公网 IP 多半就不在网卡上。对外监听写 `0.0.0.0` |
 | 启动即报证书读取失败 | 私钥属主/权限不对。见第 5 节，别直接指向 `/etc/letsencrypt/live` |
 | 报「没有私钥」 | 私钥文件里没有 PEM 格式的私钥。PKCS#8、RSA 与 EC（`BEGIN EC PRIVATE KEY`）格式都支持，加密过的私钥不支持 |
 | 启动即报证书与私钥不匹配 | `cert` 和 `key` 来自不同签发批次，重新复制同一批 |
 | 客户端连上就断 | 认证失败。journal 里有该 `<IP>:<端口>` 的认证失败记录，核对本机端 upstream 的用户名密码 |
 | 客户端超时、服务端无日志 | 流量没到进程。检查防火墙与云厂商安全组 |
-| `systemctl status` 显示 `code=exited, status=1` | 配置校验没过，或一条规则都没能启动（端口被占、证书读不了、没有启用的规则）。`journalctl -u aoproxy -n 20` 看具体那一条 |
+| `systemctl status` 显示 `code=exited, status=1` | 配置文件读不出来，或一条规则都没能启动（端口被占、证书读不了、没有启用的规则）。`journalctl -u aoproxy -n 20` 看具体那一条 |
 | 服务反复重启 | `Restart=on-failure` 在掩盖一个必然失败。先 `systemctl stop`，再用服务用户身份前台跑一次 |
 
 前台跑一次是最快的定位手段，错误直接打在终端上：

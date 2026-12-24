@@ -17,6 +17,7 @@ Item {
     property string listen:   ""
     property string detail:   ""
     property string status:   "stopped"   // stopped | starting | running | failed
+    /// 规则的开关。开着却没在跑，就是没启动成。
     property bool   ruleEnabled: true
     property string trafficUp:   ""
     property string trafficDown: ""
@@ -26,13 +27,19 @@ Item {
     /// 启动失败的原因。
     property string reason:      ""
     property int    errors:      0
+    property int    authFailures: 0
+    /// 最近一次转发失败的时间与原因。
+    property string lastFailure: ""
+    /// 能跑、但多半不是本意的设置，一行一条。
+    property string warnings:    ""
 
-    signal startRequested()
-    signal stopRequested()
+    readonly property bool live: status === "running" || status === "starting"
+
+    /// 打开或关掉规则。对没启动成的再打开一次，就是重试。
+    signal switchRequested(bool on)
     signal copyRequested()
     signal editRequested()
     signal deleteRequested()
-    signal enabledToggled(bool value)
 
     Theme { id: theme }
 
@@ -42,6 +49,12 @@ Item {
     }
 
     implicitHeight: card.implicitHeight
+
+    // 启动与停止是同一个按钮，状态一变字就换了：连点两下的第二下会做成相反的事。
+    onStatusChanged: settle.restart()
+    onRuleEnabledChanged: settle.restart()
+    Timer { id: settle; interval: 400 }
+    readonly property bool settling: settle.running
 
     Rectangle {
         id: card
@@ -53,9 +66,8 @@ Item {
         border.width: 1
         // 停掉的规则整卡压暗，一眼能从列表里区分出来。
         border.color: root.status === "running" ? Qt.darker(theme.success, 1.8) : theme.border
-        // 停用的规则整卡压暗。0.6 会把卡里的小字压到 4:1 以下，
-        // 「已停用」看得出来就够了，不必压到看不清。
-        opacity: root.ruleEnabled ? 1.0 : 0.75
+        // 再暗的话卡里的小字对比度就不到 4.5:1 了。
+        opacity: root.ruleEnabled || root.live ? 1.0 : 0.85
 
         Behavior on color { ColorAnimation { duration: 120 } }
 
@@ -72,18 +84,6 @@ Item {
             RowLayout {
                 Layout.fillWidth: true
                 spacing: theme.gap
-
-                ToggleBox {
-                    id: enabledBox
-                    text: root.t("gui.enabled")
-                    checked: root.ruleEnabled
-                    // onToggled 只在用户点击时发，属性回写不会触发，不会成环。
-                    // 点击会把上面的绑定冲掉，得重新绑上：操作若没成，勾要回到实际的状态。
-                    onToggled: {
-                        root.enabledToggled(checked)
-                        checked = Qt.binding(function () { return root.ruleEnabled })
-                    }
-                }
 
                 Rectangle {
                     implicitWidth: 8
@@ -108,13 +108,21 @@ Item {
                 }
 
                 ActionButton {
-                    text: root.status === "running" ? root.t("gui.stop") : root.t("gui.start")
+                    objectName: "retry"
+                    visible: root.status === "failed" && root.ruleEnabled
+                    text: root.t("gui.retry")
+                    compact: true
+                    onClicked: if (!root.settling) root.switchRequested(true)
+                }
+
+                ActionButton {
+                    objectName: "switch"
+                    text: root.t(root.ruleEnabled ? "gui.stop" : "gui.start")
                     enabled: root.status !== "starting"
                     compact: true
                     // 英文的 "Start"/"Stop" 比中文宽，留够免得被省略号吃掉。
                     implicitWidth: 72
-                    onClicked: root.status === "running" ? root.stopRequested()
-                                                        : root.startRequested()
+                    onClicked: if (!root.settling) root.switchRequested(!root.ruleEnabled)
                 }
             }
 
@@ -153,6 +161,25 @@ Item {
                 Layout.fillWidth: true
             }
 
+            Text {
+                // 停着的草稿写成什么样都不碍事。
+                visible: root.warnings !== "" && (root.ruleEnabled || root.live)
+                text: root.warnings
+                font.pixelSize: theme.fontSmall
+                color: theme.warning
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+
+            Text {
+                visible: root.live && root.lastFailure !== ""
+                text: root.lastFailure
+                font.pixelSize: theme.fontSmall
+                color: theme.danger
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                Layout.fillWidth: true
+            }
+
             RowLayout {
                 Layout.fillWidth: true
                 Layout.topMargin: 2
@@ -172,13 +199,19 @@ Item {
                 }
 
                 Text {
-                    visible: root.errors > 0
-                    text: root.tf("gui.errors", { count: root.errors })
+                    text: {
+                        var parts = []
+                        if (root.errors > 0)
+                            parts.push(root.tf("gui.errors", { count: root.errors }))
+                        if (root.authFailures > 0)
+                            parts.push(root.tf("gui.auth_failures", { count: root.authFailures }))
+                        return parts.join(" · ")
+                    }
                     font.pixelSize: theme.fontSmall
                     color: theme.danger
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
                 }
-
-                Item { Layout.fillWidth: true }
 
                 ActionButton {
                     text: root.t("gui.copy_env")

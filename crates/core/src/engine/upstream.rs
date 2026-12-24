@@ -130,7 +130,7 @@ async fn dial(upstream: &Upstream, host: &str, port: u16) -> Result<UpstreamConn
     let (proxy_host, proxy_port) = upstream.host_port()?;
     let tcp = connect_tcp(proxy_host, proxy_port).await?;
     let credentials = upstream.credentials();
-    match upstream.kind {
+    let result = match upstream.kind {
         UpstreamKind::Direct => unreachable!("handled above"),
         UpstreamKind::Http => {
             http_connect(UpstreamConn::Tcp(tcp), host, port, credentials).await
@@ -140,7 +140,15 @@ async fn dial(upstream: &Upstream, host: &str, port: u16) -> Result<UpstreamConn
             http_connect(UpstreamConn::Tls(Box::new(tls)), host, port, credentials).await
         }
         UpstreamKind::Socks5 => socks5_connect(tcp, host, port, credentials).await,
-    }
+    };
+    // 连上之后又断开：补上是哪台代理，光一句「连接被重置」没法排查。
+    result.map_err(|e| match e {
+        Error::Io(source) => Error::UpstreamUnreachable {
+            address: join_host_port(proxy_host, proxy_port),
+            source,
+        },
+        other => other,
+    })
 }
 
 // ─────────────── TCP ───────────────
@@ -164,20 +172,29 @@ async fn race_addresses(host: &str, port: u16) -> std::io::Result<TcpStream> {
     let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
     let mut queue = interleave_families(resolved).into_iter();
     let mut attempts = tokio::task::JoinSet::new();
-    let mut last_error = None;
+    let mut error: Option<std::io::Error> = None;
     loop {
         if let Some(addr) = queue.next() {
             attempts.spawn(TcpStream::connect(addr));
         } else if attempts.is_empty() {
-            return Err(last_error.unwrap_or_else(|| {
+            return Err(error.unwrap_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "no address found for host")
             }));
         }
         tokio::select! {
             Some(done) = attempts.join_next() => match done {
                 Ok(Ok(stream)) => return Ok(stream), // 其余尝试随 JoinSet 一起取消
-                Ok(Err(e)) => last_error = Some(e),
-                Err(e) => last_error = Some(std::io::Error::other(e)),
+                // 报第一个地址的错误。本机没有 IPv6 时那一族总是「网络不可达」，
+                // 不能让它盖住真正的原因。
+                Ok(Err(e)) => {
+                    let keep = error
+                        .as_ref()
+                        .is_some_and(|first| first.kind() != std::io::ErrorKind::NetworkUnreachable);
+                    if !keep {
+                        error = Some(e);
+                    }
+                }
+                Err(e) => error = Some(std::io::Error::other(e)),
             },
             _ = tokio::time::sleep(NEXT_ADDRESS_DELAY), if queue.len() > 0 => {}
         }
@@ -318,7 +335,9 @@ fn client_config() -> Arc<rustls::ClientConfig> {
         let root_store = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
-        let mut cfg = rustls::ClientConfig::builder()
+        let mut cfg = rustls::ClientConfig::builder_with_provider(super::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring 支持 rustls 默认的全部协议版本")
             .with_root_certificates(root_store)
             .with_no_client_auth();
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -338,7 +357,13 @@ where
     let name = ServerName::try_from(server_name.to_owned())
         .map_err(|_| Error::InvalidAddress(server_name.to_owned()))?;
 
-    connector.connect(name, stream).await.map_err(Error::Io)
+    connector
+        .connect(name, stream)
+        .await
+        .map_err(|source| Error::UpstreamTls {
+            host: server_name.to_owned(),
+            source,
+        })
 }
 
 /// UpstreamConn 的内部类型都是 Unpin，显式声明以满足 copy_bidirectional 的约束。

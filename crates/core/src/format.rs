@@ -1,22 +1,33 @@
-//! 流量与时长的显示格式，日志与界面共用。
+//! 流量、时长与时刻的显示格式，日志与界面共用。
 
 pub fn format_bytes(n: u64) -> String {
-    if n < 1024 {
+    const KB: f64 = 1024.0;
+    let n = n as f64;
+    if n < KB {
         format!("{n}B")
-    } else if n < 1024 * 1024 {
-        format!("{:.1}KB", n as f64 / 1024.0)
+    } else if n < KB * KB {
+        format!("{:.1}KB", n / KB)
+    } else if n < KB * KB * KB {
+        format!("{:.1}MB", n / KB / KB)
     } else {
-        format!("{:.1}MB", n as f64 / 1024.0 / 1024.0)
+        format!("{:.2}GB", n / KB / KB / KB)
     }
 }
 
 pub fn format_duration(d: std::time::Duration) -> String {
-    let ms = d.as_millis();
-    if ms < 1000 {
-        format!("{ms}ms")
-    } else {
-        format!("{:.1}s", d.as_secs_f64())
+    let secs = d.as_secs();
+    match secs {
+        0 => format!("{}ms", d.as_millis()),
+        1..60 => format!("{:.1}s", d.as_secs_f64()),
+        60..3600 => format!("{}m{:02}s", secs / 60, secs % 60),
+        _ => format!("{}h{:02}m", secs / 3600, secs / 60 % 60),
     }
+}
+
+/// 此刻的本地时间，`HH:MM:SS`。取不到本地时区时用 UTC。
+pub(crate) fn clock_now() -> String {
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    format!("{:02}:{:02}:{:02}", now.hour(), now.minute(), now.second())
 }
 
 #[cfg(test)]
@@ -63,6 +74,11 @@ mod tests {
     }
 
     #[test]
+    fn format_bytes_gigabytes() {
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024 / 2), "1.50GB");
+    }
+
+    #[test]
     fn format_bytes_large_value() {
         // 10.5 MB
         assert_eq!(format_bytes(10 * 1024 * 1024 + 512 * 1024), "10.5MB");
@@ -88,5 +104,8 @@ mod tests {
     #[test]
     fn format_duration_large() {
         assert_eq!(format_duration(std::time::Duration::from_millis(12500)), "12.5s");
+        assert_eq!(format_duration(std::time::Duration::from_millis(59_999)), "60.0s");
+        assert_eq!(format_duration(std::time::Duration::from_secs(61)), "1m01s");
+        assert_eq!(format_duration(std::time::Duration::from_secs(7265)), "2h01m");
     }
 }

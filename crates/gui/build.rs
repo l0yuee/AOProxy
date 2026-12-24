@@ -28,6 +28,7 @@ fn main() {
                 "qml/PasswordInput.qml",
                 "qml/ToggleBox.qml",
                 "qml/Dropdown.qml",
+                "qml/KeepVisible.qml",
             ],
             rust_files: &[
                 "src/bridge/app.rs",
@@ -87,12 +88,16 @@ fn deploy_qt() {
         return;
     }
 
-    // OUT_DIR 形如 target/<profile>/build/<crate>-<hash>/out，
-    // 上溯三级正是 exe 的落地目录。指定 --target 时多一层三元组，
-    // 相对层级不变。
+    // OUT_DIR 在 target/<profile>/build/ 之下，那个 build 的上一级正是 exe 的落地目录。
+    // 不能数层数：Cargo 1.100 起 build 里面多分了一层目录。
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let Some(dest) = out.ancestors().nth(3).map(Path::to_path_buf) else {
-        println!("cargo:warning=无法由 OUT_DIR 推出 target 目录，跳过 Qt 部署");
+    let Some(dest) = out
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == "build"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+    else {
+        println!("cargo:warning=无法由 OUT_DIR（{}）推出 target 目录，跳过 Qt 部署", out.display());
         return;
     };
 

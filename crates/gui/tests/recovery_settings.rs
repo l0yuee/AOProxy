@@ -39,7 +39,6 @@ fn recovery_preserves_settings_and_then_uses_engine_config() {
             default_config_path: "default.toml".into(),
             launched_at_login: false,
             config_error: Some("invalid config".into()),
-            config_warning: None,
         },
     );
     let initial = shared::current_config().app;

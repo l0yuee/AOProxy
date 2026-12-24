@@ -24,6 +24,9 @@ tokio-util = "0.7"
 # 只为设 TCP 保活；tokio 自己就依赖它，没有多带一个 crate。
 socket2 = "0.6"
 
+# 只为调高描述符上限（Unix）；tokio 自己就依赖它。
+libc = "0.2"
+
 # http
 hyper = { version = "1.11", features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -53,14 +56,14 @@ clap = { version = "4.6", features = ["derive", "wrap_help"] }
 
 # logging
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter", "time", "local-time"] }
+tracing-subscriber = { version = "0.3", features = ["fmt", "time", "local-time"] }
 
 # misc
 thiserror = "2.0"
 directories = "6.0"
 base64 = "0.22"
 parking_lot = "0.12"
-time = { version = "0.3", features = ["formatting", "local-offset", "macros"] }
+time = { version = "0.3", features = ["formatting", "local-offset"] }
 
 # gui
 # cxx 必须是 GUI crate 的直接依赖：cxx-qt 生成的桥接代码里带 #[cxx::bridge]，

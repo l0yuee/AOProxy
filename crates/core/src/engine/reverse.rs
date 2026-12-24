@@ -15,58 +15,38 @@
 //! 目标服务；回 401 又会诱导客户端把凭据塞进同一个头。因此代理自己的凭据单独走
 //! `Proxy-Authorization`，失败回 407，该头随即被当作 hop-by-hop 剥掉。
 
-use std::net::SocketAddr;
-use std::sync::Arc;
-
 use http::{Method, Request, Response, StatusCode};
-use hyper::body::Incoming;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_util::sync::CancellationToken;
 
-use crate::config::{Rule, Target};
+use crate::config::Target;
 use crate::engine::auth;
 use crate::engine::http_relay::{
-    self, drain_body, text_response, BoxError, Destination, ProxyBody, TunnelSlot,
-    DRAIN_LIMIT_UNAUTHENTICATED,
+    self, text_response, BoxError, Destination, ProxyBody, RequestBody, Session,
 };
-use crate::status::Stats;
 
 // ─────────────── 公开入口 ───────────────
 
 /// 处理一条反向代理连接。`stream` 已是明文（TLS 入站在上层解密）。
-pub async fn handle_reverse<S>(
-    stream: S,
-    peer_addr: SocketAddr,
-    rule: &Arc<Rule>,
-    stats: &Arc<Stats>,
-    cancel: &CancellationToken,
-) -> Result<(), BoxError>
+pub async fn handle_reverse<S>(stream: S, session: &Session) -> Result<(), BoxError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    http_relay::serve_connection(stream, rule, stats, cancel, |req, slot| {
-        serve_reverse(req, peer_addr, Arc::clone(rule), Arc::clone(stats), slot)
-    })
-    .await
+    http_relay::serve_connection(stream, session, serve_reverse).await
 }
 
 // ─────────────── 核心处理 ───────────────
 
-async fn serve_reverse(
-    req: Request<Incoming>,
-    peer_addr: SocketAddr,
-    rule: Arc<Rule>,
-    stats: Arc<Stats>,
-    slot: TunnelSlot,
-) -> Response<ProxyBody> {
+async fn serve_reverse(mut req: Request<RequestBody>, session: Session) -> Response<ProxyBody> {
+    let rule = &session.rule;
+
     // ── Basic 认证（未配置时 check_basic 直接放行）──
     let credential = req
         .headers()
         .get(http::header::PROXY_AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     if !auth::check_basic(&rule.auth, credential).is_ok() {
-        auth::record_failure(&rule, &stats, peer_addr);
-        drain_body(req.into_body(), DRAIN_LIMIT_UNAUTHENTICATED).await;
+        auth::record_failure(&session);
+        req.body_mut().reject();
         return http_relay::proxy_auth_required();
     }
 
@@ -77,8 +57,8 @@ async fn serve_reverse(
         .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
 
     let Ok(stripped_path) = auth::check_path_token(&rule.auth, &original_path) else {
-        auth::record_failure(&rule, &stats, peer_addr);
-        drain_body(req.into_body(), DRAIN_LIMIT_UNAUTHENTICATED).await;
+        auth::record_failure(&session);
+        req.body_mut().reject();
         // 回 404 而不是 401：令牌错误与路径不存在对外表现一致，不给探测者信号。
         return text_response(StatusCode::NOT_FOUND, "Not Found");
     };
@@ -95,7 +75,7 @@ async fn serve_reverse(
     // ── 解析目标 ──
     let Some(target) = rule.target.as_deref().and_then(|t| Target::parse(t).ok()) else {
         // 启动时校验过，走不到这里。
-        stats.error();
+        session.stats.error();
         return text_response(StatusCode::BAD_GATEWAY, "Bad Gateway");
     };
 
@@ -106,14 +86,15 @@ async fn serve_reverse(
         port: target.port,
         path: &path,
     };
-    http_relay::forward(req, dest, &rule, &stats, &slot).await
+    http_relay::forward(req, dest, &session).await
 }
 
 /// 把目标基路径接在请求路径前面。`base` 要么为空，要么以 `/` 开头且不以 `/` 结尾。
+/// `*`（`OPTIONS *`）指整个服务器，有基路径时就是基路径本身。
 fn join_path(base: &str, rest: &str) -> String {
     if base.is_empty() {
         rest.to_owned()
-    } else if rest == "/" {
+    } else if matches!(rest, "/" | "*") {
         base.to_owned()
     } else if let Some(query) = rest.strip_prefix("/?") {
         format!("{base}?{query}")
@@ -131,6 +112,7 @@ mod tests {
         assert_eq!(join_path("", "/v1/messages"), "/v1/messages");
         assert_eq!(join_path("/api", "/v1/messages"), "/api/v1/messages");
         assert_eq!(join_path("/api", "/"), "/api");
+        assert_eq!(join_path("/api", "*"), "/api");
         assert_eq!(join_path("/api", "/?a=1"), "/api?a=1");
         // 查询串跟着路径一起过去
         assert_eq!(join_path("/api", "/v1?stream=true"), "/api/v1?stream=true");

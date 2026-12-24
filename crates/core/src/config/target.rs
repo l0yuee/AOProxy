@@ -57,6 +57,10 @@ impl Target {
             &owned
         };
         let (host, port) = super::parse_host_port(full).map_err(|()| INVALID)?;
+        // `https//host` 漏了冒号，补上协议后成了 `https://https//host`。
+        if ["http", "https"].iter().any(|s| host.eq_ignore_ascii_case(s)) {
+            return Err("valid.target_scheme");
+        }
 
         Ok(Self {
             use_tls,
@@ -105,6 +109,7 @@ mod tests {
             "https://h#f",
             "https://a b",
             "https://http://h",
+            "https://https//api.anthropic.com",
             "https://[",
             "https://::1",
             "https://user:secret@h",

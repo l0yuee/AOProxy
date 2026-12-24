@@ -1,6 +1,6 @@
 //! `LogModel` — 日志环形缓冲的 QAbstractListModel 包装。
 //!
-//! GUI 日志面板绑定此模型；`AppBridge` 在收到日志通知时调用 `refresh()`。
+//! GUI 日志面板绑定此模型。它构造时起一条线程等日志到达的通知，来了就 `refresh()`。
 
 use std::pin::Pin;
 use std::sync::Arc;

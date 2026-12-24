@@ -25,17 +25,28 @@ use std::sync::Arc;
 
 use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QQuickStyle, QString, QUrl};
 
+use aoproxy_core::config::ConfigFile;
 use aoproxy_core::{autostart, config, i18n, Config, Engine as AoEngine, Error, Language};
 
 fn main() {
     let args = LaunchArgs::parse(std::env::args_os().skip(1));
+    // 先按系统语言，读到配置后再看用户有没有选过：加载出错时的提示也得有个语言。
+    i18n::set_language(Language::detect());
 
     // 单实例守卫放在最前面：抢不到锁说明已有窗口在跑，把它唤到前台然后安静退出。
     // 早于 runtime 与 Qt 的一切初始化——第二次启动不该闪一下窗口再消失。
     let show_rx = match single_instance::acquire(!args.autostart) {
         single_instance::Acquire::Primary(rx) => rx,
-        single_instance::Acquire::Secondary => return,
+        single_instance::Acquire::Secondary => {
+            // 换配置文件会停掉正在用的规则，不能替用户做主；但也不能让人以为换过了。
+            if let Some(path) = &args.config {
+                let path = path.display().to_string();
+                eprintln!("{}", i18n::tr_args("gui.already_running", &[("path", &path)]));
+            }
+            return;
+        }
     };
+    aoproxy_core::engine::raise_fd_limit();
 
     // tokio runtime 必须在 Qt 事件循环之前启动，供桥接对象使用。
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -55,54 +66,45 @@ fn main() {
     let mut app = QGuiApplication::new();
     let mut engine = QQmlApplicationEngine::new();
 
-    // 先按系统语言，读到配置后再看用户有没有选过：加载出错时的提示也得有个语言。
-    i18n::set_language(Language::detect());
-
     // 配置文件：命令行 `--config` > 设置页记下的位置 > 平台默认。
     //
     // 位置文件坏了，或指定的文件不在了（所在的盘还没挂载），一律当作配置没读出来：
     // 换成默认配置接着跑的话，用户看到的是另一份规则，之后的改动还会写进错的文件。
     let default_config_path = config::config_path().unwrap_or_default();
-    let (config_path, cfg) = match config::resolve_config_path(args.config.as_deref()) {
+    let (config_path, file) = match config::resolve_config_path(args.config.as_deref()) {
         Ok(path) => {
-            let cfg = load_config(&path, path == default_config_path);
-            (path, cfg)
+            let file = load_config(&path, path == default_config_path);
+            (path, file)
         }
         Err(e) => (default_config_path.clone(), Err(e)),
     };
 
     // 用户在设置页选过语言就用选的，没选过跟随系统。
-    if let Ok(c) = &cfg {
-        i18n::set_language(c.app.effective_language());
+    if let Ok(file) = &file {
+        i18n::set_language(file.config.app.effective_language());
     }
 
     // 初始化日志（GUI 模式：写 stderr 同时写环形缓冲）
     let (log_buf, log_rx) = aoproxy_core::log::LogBuffer::new();
-    let (log_enabled, log_level) = match &cfg {
-        Ok(c) => (c.app.logging_enabled, c.app.log_level),
+    let (log_enabled, log_level) = match &file {
+        Ok(file) => (file.config.app.logging_enabled, file.config.app.log_level),
         Err(_) => (true, aoproxy_core::config::LogLevel::Info),
     };
     aoproxy_core::log::init(log_enabled, log_level, Some(log_buf.clone()));
 
-    let config_error = cfg.as_ref().err().map(Error::localized);
-    // 文件读得出来、内容却有问题（两条规则撞了端口之类）：照常载入好让用户去改，
-    // 但要说一声，不能等到启动规则时才知道。
-    let config_warning = cfg
-        .as_ref()
-        .ok()
-        .and_then(|c| c.validate().err())
-        .map(|e| e.localized());
-    if let Some(e) = config_error.as_ref().or(config_warning.as_ref()) {
+    let config_error = file.as_ref().err().map(Error::localized);
+    if let Some(e) = &config_error {
         tracing::error!("{e}");
+    }
+    // 文件读得出来、内容却有问题（两条规则撞了端口之类）：照常载入好让用户去改，
+    // 界面上也有提示，见 `AppBridge.configWarning`。
+    for problem in file.iter().flat_map(|file| file.config.problems()) {
+        tracing::warn!("{}", problem.localized());
     }
 
     // 三个桥接对象由 QML 各自实例化，必须共享同一份引擎与日志缓冲。
-    //
-    // 引擎带上配置路径，界面里增删规则、改设置才能落盘；只用 `new` 的话
-    // 改动只活在内存里，重启就没了。
     bridge::shared::init(
-        cfg.ok()
-            .map(|c| Arc::new(AoEngine::with_config_path(c, &config_path))),
+        file.ok().map(|file| Arc::new(AoEngine::from_file(file))),
         log_buf,
         log_rx,
         show_rx,
@@ -111,7 +113,6 @@ fn main() {
             default_config_path,
             launched_at_login: args.autostart,
             config_error,
-            config_warning,
         },
     );
 
@@ -136,12 +137,12 @@ fn main() {
 
 /// 读配置。默认位置上还没有文件算正常：从空配置起步（界面语言跟随系统），
 /// 第一次改动时写盘。别处的文件是用户指定的，不在就是出了问题。
-fn load_config(path: &std::path::Path, is_default: bool) -> aoproxy_core::Result<Config> {
-    match Config::load(path) {
+fn load_config(path: &std::path::Path, is_default: bool) -> aoproxy_core::Result<ConfigFile> {
+    match ConfigFile::load(path) {
         Err(Error::ConfigRead { source, .. })
             if is_default && source.kind() == std::io::ErrorKind::NotFound =>
         {
-            Ok(Config::default_empty())
+            Ok(ConfigFile::new(path, Config::default_empty()))
         }
         other => other,
     }

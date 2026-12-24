@@ -1,7 +1,9 @@
 //! 错误类型。
 //!
-//! [`Display`]输出为技术性描述，用于日志与 `--log-level debug`。
-//! 面向用户的提示文案由[`crate::i18n`]按[`Error::i18n_key`]取得的键查表得到。
+//! [`Display`] 输出为技术性描述，供调试用；面向用户的文案由 [`Error::localized`] 给出。
+//!
+//! 指明是哪条规则的字段（`id`、`first`、`second`）装的是 [`crate::Rule::label`]，
+//! 即「名称 (ID)」，只有 `UnknownRule` 与 `DuplicateRuleId` 是裸 ID。
 //!
 //! [`Display`]: std::fmt::Display
 
@@ -97,9 +99,16 @@ pub enum Error {
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("upstream `{address}` is unreachable: {source}")]
+    #[error("cannot connect to `{address}`: {source}")]
     UpstreamUnreachable {
         address: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("TLS handshake with `{host}` failed: {source}")]
+    UpstreamTls {
+        host: String,
         #[source]
         source: std::io::Error,
     },
@@ -122,10 +131,8 @@ pub enum Error {
 }
 
 impl Error {
-    /// 该错误对应的 i18n 词条键，供 GUI 与 CLI 展示本地化提示。
-    ///
-    /// 词条中的占位符由调用方按变体自行填充；此处只负责给出键名。
-    pub fn i18n_key(&self) -> &'static str {
+    /// 该错误对应的 i18n 词条键。
+    fn i18n_key(&self) -> &'static str {
         match self {
             Self::ConfigDirUnavailable => "err.config_dir",
             Self::ConfigRead { .. } => "err.config_read",
@@ -138,7 +145,13 @@ impl Error {
             Self::DuplicateRuleId(_) => "err.duplicate_id",
             Self::ListenConflict { .. } => "err.listen_conflict",
             Self::UnknownRule(_) => "err.unknown_rule",
-            Self::Bind { .. } => "err.bind",
+            // 最常见的几种各有一句说得出怎么办的话，不必再附系统给的原文。
+            Self::Bind { source, .. } => match source.kind() {
+                std::io::ErrorKind::AddrInUse => "err.bind_in_use",
+                std::io::ErrorKind::PermissionDenied => "err.bind_denied",
+                std::io::ErrorKind::AddrNotAvailable => "err.bind_no_address",
+                _ => "err.bind",
+            },
             Self::AlreadyRunning { .. } => "err.already_running",
             Self::TlsFileRead { .. } => "err.tls_file_read",
             Self::TlsNoCert(_) => "err.tls_no_cert",
@@ -146,6 +159,7 @@ impl Error {
             Self::Tls(_) => "err.tls",
             Self::Io(_) => "err.io",
             Self::UpstreamUnreachable { .. } => "err.upstream_unreachable",
+            Self::UpstreamTls { .. } => "err.upstream_tls",
             Self::UpstreamTimeout { .. } => "err.upstream_timeout",
             Self::Socks(_) => "err.socks",
             Self::UpstreamConnectRejected { .. } => "err.upstream_rejected",
@@ -157,12 +171,9 @@ impl Error {
     /// 面向用户的本地化文案，按当前界面语言给出。
     ///
     /// 词条取 [`Self::i18n_key`]，占位符按变体填好；带底层原因（I/O、TLS、TOML 解析）
-    /// 的变体在末尾接上原因，免得「无法绑定 127.0.0.1:8080」少了最要紧的那句
-    /// 「端口已被占用」。日志与调试仍用 [`Display`] 的技术性描述。
+    /// 的变体在末尾接上原因，免得只说「无法监听」而不说为什么。
     ///
     /// 结果总是一行：GUI 的提示条放不下多行。
-    ///
-    /// [`Display`]: std::fmt::Display
     pub fn localized(&self) -> String {
         let mut args: Vec<(&str, String)> = Vec::new();
         let mut cause: Option<String> = None;
@@ -198,7 +209,11 @@ impl Error {
             Self::Bind { id, addr, source } => {
                 args.push(("id", id.clone()));
                 args.push(("addr", addr.to_string()));
-                cause = Some(source.to_string());
+                args.push(("ip", addr.ip().to_string()));
+                args.push(("port", addr.port().to_string()));
+                if self.i18n_key() == "err.bind" {
+                    cause = Some(source.to_string());
+                }
             }
             Self::ConfigChangedOnDisk(path) | Self::TlsNoCert(path) | Self::TlsNoKey(path) => {
                 args.push(("path", path.display().to_string()));
@@ -209,6 +224,10 @@ impl Error {
                 args.push(("address", address.clone()));
                 cause = Some(source.to_string());
             }
+            Self::UpstreamTls { host, source } => {
+                args.push(("host", host.clone()));
+                cause = Some(source.to_string());
+            }
             Self::UpstreamTimeout { address, secs } => {
                 args.push(("address", address.clone()));
                 args.push(("secs", secs.to_string()));
@@ -217,6 +236,10 @@ impl Error {
             Self::UpstreamConnectRejected { target, status } => {
                 args.push(("target", target.clone()));
                 args.push(("status", status.to_string()));
+                // 明文 http:// 的目标也走 CONNECT，而不少代理（Squid 默认如此）只放行 443。
+                if matches!(status, 403 | 405) && !target.ends_with(":443") {
+                    cause = Some(crate::i18n::tr("err.upstream_only_443").to_owned());
+                }
             }
             Self::InvalidAddress(address) => args.push(("address", address.clone())),
             Self::Autostart(source) => cause = Some(source.to_string()),
@@ -302,6 +325,8 @@ mod tests {
             Error::ListenConflict { first: "a".into(), second: "b".into(), addr: "x".into() },
             Error::UnknownRule("a".into()),
             Error::Bind { id: "a".into(), addr: "127.0.0.1:1".parse().unwrap(), source: io() },
+            Error::UpstreamTls { host: "h".into(), source: io() },
+            Error::UpstreamConnectRejected { target: "h:80".into(), status: 403 },
             Error::AlreadyRunning { id: "a".into() },
             Error::TlsFileRead { path: path.clone(), source: io() },
             Error::TlsNoCert(path.clone()),
@@ -340,17 +365,35 @@ mod tests {
         }
     }
 
-    /// 带底层原因的错误要把原因带上：「无法绑定」而不说「端口被占用」等于没说。
+    /// 带底层原因的错误要把原因带上：「无法监听」而不说为什么等于没说。
     #[test]
     fn localized_keeps_the_cause() {
         let e = Error::Bind {
             id: "claude".into(),
             addr: "127.0.0.1:8080".parse().unwrap(),
-            source: std::io::Error::new(std::io::ErrorKind::AddrInUse, "Address already in use"),
+            source: std::io::Error::other("something odd"),
         };
         let text = e.localized();
-        assert!(text.contains("claude"), "{text}");
-        assert!(text.contains("127.0.0.1:8080"), "{text}");
-        assert!(text.contains("Address already in use"), "{text}");
+        for part in ["claude", "127.0.0.1:8080", "something odd"] {
+            assert!(text.contains(part), "{text}");
+        }
+    }
+
+    /// 常见的绑定失败各有各的说法，都点明是哪个端口或地址。
+    #[test]
+    fn common_bind_errors_are_explained() {
+        use std::io::ErrorKind::{AddrInUse, AddrNotAvailable, PermissionDenied};
+        let texts = [AddrInUse, PermissionDenied, AddrNotAvailable].map(|kind| {
+            Error::Bind {
+                id: "claude".into(),
+                addr: "10.0.0.1:80".parse().unwrap(),
+                source: std::io::Error::new(kind, "RAW"),
+            }
+            .localized()
+        });
+        for text in &texts {
+            assert!(text.contains("claude") && text.contains("10.0.0.1") && !text.contains("RAW"), "{text}");
+        }
+        assert!(texts[0] != texts[1] && texts[1] != texts[2]);
     }
 }

@@ -236,7 +236,7 @@ pub struct LogEntry {
     pub timestamp: String,
 }
 
-/// 固定容量的环形日志缓冲，容量由`MAX`常量决定。
+/// 固定容量的环形日志缓冲，容量由 [`LOG_BUFFER_CAPACITY`] 决定。
 /// 满时丢弃最旧的记录。线程安全，GUI 可以在主线程之外写入。
 #[derive(Debug)]
 pub struct LogBuffer {
@@ -321,11 +321,7 @@ where
         let mut visitor = FieldVisitor::default();
         event.record(&mut visitor);
 
-        let timestamp = {
-            let now = time::OffsetDateTime::now_local()
-                .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
-            format!("{:02}:{:02}:{:02}", now.hour(), now.minute(), now.second())
-        };
+        let timestamp = crate::format::clock_now();
 
         self.buffer.push(LogEntry {
             seq: 0,

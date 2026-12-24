@@ -1,4 +1,4 @@
-# Run the native Qt menu regression tests with the same Qt as the Windows GUI.
+# Run the QML tests (tray menu, rule card, rule editor, log view) with the same Qt as the Windows GUI.
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $qtRoot = Join-Path $repoRoot 'third_party/qt'

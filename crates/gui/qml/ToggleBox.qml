@@ -6,6 +6,7 @@ CheckBox {
     id: root
 
     Theme { id: theme }
+    KeepVisible { target: root }
 
     font.pixelSize: theme.fontBody
     spacing: theme.gap

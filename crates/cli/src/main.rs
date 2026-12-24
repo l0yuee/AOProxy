@@ -7,15 +7,15 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
-use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use clap::{Arg, ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
+use aoproxy_core::engine::DRAIN_LIMIT;
 use aoproxy_core::i18n::{tr, tr_args};
 use aoproxy_core::{config, i18n, log as aolog, Config, Engine, Error, Language, LogLevel, Mode};
 
-/// 退出前等正在传输的响应收尾的上限。须小于 systemd 单元里的 `TimeoutStopSec`。
-const DRAIN_LIMIT: Duration = Duration::from_secs(10);
+/// 命令行参数有误时的退出码，与 clap 自己报错时一致。
+const USAGE_ERROR: u8 = 2;
 
 // ─────────────── 顶层 CLI ───────────────
 
@@ -173,9 +173,10 @@ enum ConfigAction {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // 先定语言再解析参数：帮助与参数错误也要用它。
+    // 先定语言再解析参数：帮助也要用它。
     i18n::set_language(Language::detect());
-    let matches = localize_help(Cli::command()).get_matches();
+    aoproxy_core::engine::raise_fd_limit();
+    let matches = localized_command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
     match cli.command {
@@ -186,32 +187,83 @@ async fn main() -> ExitCode {
     }
 }
 
-/// 把帮助文案换成当前界面语言的：命令取 `help.cmd_<名字>`，参数取 `help.<参数名>`。
+/// 整个命令行，帮助已换成当前界面语言。
+fn localized_command() -> clap::Command {
+    // `help` 子命令是 clap 在 build 时才添上的，之后才改得到它的说明。
+    fn localize_help_command(cmd: clap::Command) -> clap::Command {
+        cmd.mut_subcommands(|sub| match sub.get_name() {
+            "help" => sub.about(tr("help.cmd_help")),
+            _ => localize_help_command(sub),
+        })
+    }
+    let mut cmd = localize_help(Cli::command());
+    cmd.build();
+    localize_help_command(cmd)
+}
+
+/// 把帮助换成当前界面语言的：命令取 `help.cmd_<名字>`，参数取 `help.<参数名>`。
+///
+/// 连同 clap 自带的标题、`-h` / `-V` 与「默认值、可选值」的标注一起换掉，否则中文帮助里
+/// 夹着半页英文。可选值与默认值写在词条正文里。
 fn localize_help(cmd: clap::Command) -> clap::Command {
     let about = tr(&format!("help.cmd_{}", cmd.get_name()));
+    let flag = |id: &'static str, short: char, action: ArgAction| {
+        Arg::new(id).short(short).long(id).action(action)
+    };
     cmd.about(about)
         .long_about(None::<&str>)
+        .disable_help_flag(true)
+        .disable_version_flag(true)
+        .arg(flag("help", 'h', ArgAction::Help))
+        .arg(flag("version", 'V', ArgAction::Version))
+        .subcommand_help_heading(tr("help.heading_commands"))
+        .help_template(format!("{{about}}\n\n{} {{usage}}\n\n{{all-args}}", tr("help.heading_usage")))
         .mut_args(|arg| {
             let help = tr(&format!("help.{}", arg.get_id()));
-            arg.help(help).long_help(None::<&str>)
+            let takes_value = arg.get_action().takes_values();
+            arg.help(help)
+                .long_help(None::<&str>)
+                .help_heading(tr("help.heading_options"))
+                .hide_possible_values(takes_value)
+                .hide_default_value(takes_value)
         })
         .mut_subcommands(localize_help)
 }
 
+/// 往标准错误写一行。`eprintln!` 在写不出去时（终端已关闭）会 panic。
+fn print_err(text: &str) {
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
+
+fn print_error(reason: &str) {
+    print_err(&tr_args("cli.error", &[("reason", reason)]));
+}
+
 /// 报错并给出失败的退出码。
 fn fail(reason: &str) -> ExitCode {
-    eprintln!("{}", tr_args("cli.error", &[("reason", reason)]));
+    print_error(reason);
     ExitCode::FAILURE
 }
 
-/// 读配置失败：文件不存在时多给一句怎么生成配置的提示。
-fn fail_load(e: &Error) -> ExitCode {
-    let code = fail(&e.localized());
+/// 读配置失败：文件不存在时多给一句怎么生成配置的提示。`path` 是 `-c` 给出的路径。
+fn fail_load(e: &Error, path: Option<&Path>) -> ExitCode {
+    print_error(&e.localized());
     if matches!(e, Error::ConfigRead { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
     {
-        eprintln!("{}", tr("cli.config_missing_hint"));
+        print_err(&tr_args(
+            "cli.config_missing_hint",
+            &[("command", &command_line("aoproxy config init", path))],
+        ));
     }
-    code
+    ExitCode::FAILURE
+}
+
+/// 提示里的命令：带着 `-c` 来的，下一步也得带着它，否则操作的是另一个文件。
+fn command_line(command: &str, path: Option<&Path>) -> String {
+    match path {
+        Some(path) => format!("{command} -c \"{}\"", path.display()),
+        None => command.to_owned(),
+    }
 }
 
 /// 往标准输出写结果。`println!` 在对端关闭管道（`config show | head`）时会 panic。
@@ -232,9 +284,14 @@ async fn run(args: RunArgs) -> ExitCode {
 
     // --listen 给出时走临时规则，整个配置文件不参与。
     let (config, cfg_path) = if args.listen.is_some() {
-        match build_ad_hoc_config(&args) {
+        let built = build_ad_hoc_config(&args)
+            .and_then(|config| config.validate().map(|()| config).map_err(|e| e.localized()));
+        match built {
             Ok(config) => (config, None),
-            Err(e) => return fail(&e),
+            Err(e) => {
+                print_error(&e);
+                return ExitCode::from(USAGE_ERROR);
+            }
         }
     } else {
         // 配置文件不存在就报错退出，而不是当成空配置：那样什么都没监听，
@@ -245,12 +302,9 @@ async fn run(args: RunArgs) -> ExitCode {
         };
         match Config::load(&path) {
             Ok(config) => (config, Some(path)),
-            Err(e) => return fail_load(&e),
+            Err(e) => return fail_load(&e, args.config.as_deref()),
         }
     };
-    if let Err(e) = config.validate() {
-        return fail(&e.localized());
-    }
 
     tracing::info!(
         "{}",
@@ -263,11 +317,12 @@ async fn run(args: RunArgs) -> ExitCode {
         tracing::info!("{}", tr_args("log.config_path", &[("path", &path.display().to_string())]));
     }
 
-    // 创建引擎。CLI 不改配置，故不关联配置文件路径。
+    // 创建引擎。CLI 不改配置，故不关联配置文件路径。规则由引擎在启动时逐条检查：
+    // 一条写坏了只影响它自己，没启用的写成什么样都不碍事。要一次查全用 `config check`。
     let engine = Engine::new(config);
 
     let errors = if args.rules.is_empty() {
-        engine.start_all().await
+        engine.start_enabled().await
     } else {
         let mut ids = args.rules.clone();
         ids.sort();
@@ -283,23 +338,26 @@ async fn run(args: RunArgs) -> ExitCode {
 
     // 启动失败的原因引擎已写进日志。静默模式下日志是关的，得另外报出来：
     // 「静默」是不要日志，不是连为什么没跑起来都不说。ID 写错则根本没进引擎的日志。
+    let mut unknown = false;
     for (_, e) in &errors {
+        unknown |= matches!(e, Error::UnknownRule(_));
         if args.quiet || matches!(e, Error::UnknownRule(_)) {
-            fail(&e.localized());
+            print_error(&e.localized());
         }
+    }
+    if unknown {
+        let ids: Vec<String> = engine.config().rules.into_iter().map(|r| r.id).collect();
+        print_err(&tr_args("cli.known_rules", &[("ids", &ids.join(", "))]));
     }
 
     // 一条规则都没跑起来就退出，而不是守着一个空进程等 Ctrl+C：在 systemd 下那看起来
     // 一切正常（active），实际什么都没在监听，Restart=on-failure 也无从介入。
     let running = engine.running_count();
     if running == 0 {
-        eprintln!(
-            "{}",
-            tr(if errors.is_empty() { "cli.no_rules" } else { "cli.all_failed" })
-        );
+        print_err(tr(if errors.is_empty() { "cli.no_rules" } else { "cli.all_failed" }));
         return ExitCode::FAILURE;
     }
-    log_client_settings(&engine);
+    log_hints(&engine);
     tracing::info!("{}", tr_args("cli.running", &[("count", &running.to_string())]));
 
     // 信号处理先装好再等：收尾期间的第二次 Ctrl+C 也由它接住。
@@ -321,29 +379,31 @@ async fn run(args: RunArgs) -> ExitCode {
             )
         );
         tokio::select! {
-            _ = engine.drain(DRAIN_LIMIT) => {}
+            _ = engine.drain() => {}
             _ = signals.recv() => {}
         }
     }
     ExitCode::SUCCESS
 }
 
-/// 告诉用户客户端该填什么。只说监听本机的规则：对外监听的，客户端多半在别的机器上，
-/// 该用哪个地址这里不知道。
-fn log_client_settings(engine: &Engine) {
+/// 对跑起来的规则：提醒多半不是本意的设置，再告诉用户客户端该填什么。
+///
+/// 客户端设置只说监听本机的规则：对外监听的，客户端多半在别的机器上，该用哪个地址
+/// 这里不知道。
+fn log_hints(engine: &Engine) {
     for rule in &engine.config().rules {
-        let running = engine.rule_status(&rule.id) == Some(aoproxy_core::RuleStatus::Running);
-        let local = ["127.", "[::1]", "localhost"].iter().any(|p| rule.listen.starts_with(p));
-        // 端口 0 由系统分配，配置里看不出实际是几号。
-        if !running || !local || rule.listen.ends_with(":0") {
+        if engine.rule_status(&rule.id) != Some(aoproxy_core::RuleStatus::Running) {
+            continue;
+        }
+        for warning in rule.warnings() {
+            tracing::warn!(rule_id = %rule.id, "{warning}");
+        }
+        if !config::parse_listen(&rule.listen).is_ok_and(|addr| addr.ip().is_loopback()) {
             continue;
         }
         if let Some(setting) = rule.client_setting(false) {
-            let text = match setting.variable {
-                Some(name) => format!("{name}={}", setting.value),
-                None => format!("Base URL {}", setting.value),
-            };
-            tracing::info!(rule_id = %rule.id, "{}", tr_args("log.client_setting", &[("setting", &text)]));
+            let text = tr_args("log.client_setting", &[("setting", &setting.summary())]);
+            tracing::info!(rule_id = %rule.id, "{text}");
         }
     }
 }
@@ -377,55 +437,71 @@ impl ShutdownSignals {
 // ─────────────── config 子命令 ───────────────
 
 fn config_cmd(args: ConfigArgs) -> ExitCode {
-    let path = match config::resolve_config_path(args.config.as_deref()) {
+    let explicit = args.config.as_deref();
+    let path = match config::resolve_config_path(explicit) {
         Ok(path) => path,
         Err(e) => return fail(&e.localized()),
     };
     match args.action {
         ConfigAction::Path => print_out(&format!("{}\n", path.display())),
-        ConfigAction::Init => config_init(&path),
-        ConfigAction::Check => config_check(&path),
+        ConfigAction::Init => config_init(&path, explicit),
+        ConfigAction::Check => config_check(&path, explicit),
         ConfigAction::Show => match Config::load(&path) {
-            Ok(cfg) => match toml::to_string_pretty(&cfg) {
+            Ok(cfg) => match cfg.to_file_content() {
                 Ok(text) => print_out(&text),
-                Err(e) => fail(&e.to_string()),
+                Err(e) => fail(&e.localized()),
             },
-            Err(e) => fail_load(&e),
+            Err(e) => fail_load(&e, explicit),
         },
     }
 }
 
-fn config_init(path: &Path) -> ExitCode {
+fn config_init(path: &Path, explicit: Option<&Path>) -> ExitCode {
     let shown = path.display().to_string();
     if path.exists() {
-        eprintln!("{}", tr_args("cli.config_exists", &[("path", &shown)]));
-        eprintln!("{}", tr("cli.config_exists_hint"));
+        print_err(&tr_args("cli.config_exists", &[("path", &shown)]));
+        print_err(tr("cli.config_exists_hint"));
         return ExitCode::FAILURE;
     }
     match Config::example().save(path) {
         Ok(()) => print_out(&format!(
             "{}\n{}\n",
             tr_args("cli.config_written", &[("path", &shown)]),
-            tr("cli.config_written_hint")
+            tr_args(
+                "cli.config_written_hint",
+                &[("command", &command_line("aoproxy run", explicit))]
+            )
         )),
         Err(e) => fail(&e.localized()),
     }
 }
 
-fn config_check(path: &Path) -> ExitCode {
+fn config_check(path: &Path, explicit: Option<&Path>) -> ExitCode {
     let cfg = match Config::load(path) {
         Ok(cfg) => cfg,
-        Err(e) => return fail_load(&e),
+        Err(e) => return fail_load(&e, explicit),
     };
-    // 校验分两步：先查字段与跨规则约束，再读证书确认私钥配对。
-    if let Err(e) = cfg.validate().and_then(|()| cfg.verify_tls_pairs()) {
-        eprintln!("{}", tr_args("cli.config_invalid", &[("reason", &e.localized())]));
+    for rule in &cfg.rules {
+        for warning in rule.warnings() {
+            print_err(&tr_args(
+                "cli.config_warning",
+                &[("rule", &rule.label()), ("reason", warning)],
+            ));
+        }
+    }
+    // 先查字段与跨规则约束，再读证书确认私钥配对。有几处问题就报几处，免得改一处跑一遍。
+    let mut problems = cfg.problems();
+    problems.extend(cfg.tls_problems());
+    if !problems.is_empty() {
+        for e in &problems {
+            print_err(&tr_args("cli.config_invalid", &[("reason", &e.localized())]));
+        }
         return ExitCode::FAILURE;
     }
     let enabled = cfg.enabled_rules().len();
     if enabled == 0 {
         // 配置本身没错，但 `aoproxy run` 会因此退出，得提醒一声。
-        eprintln!("{}", tr("cli.no_rules"));
+        print_err(tr("cli.no_rules"));
     }
     print_out(&format!(
         "{}\n",
@@ -444,20 +520,25 @@ fn config_check(path: &Path) -> ExitCode {
 /// 由命令行参数拼出一份只含一条规则的配置，不读也不写配置文件。
 ///
 /// 字段校验交给 [`Config::validate`]：`--mode reverse` 缺 `--target`、监听地址写错
-/// 这类问题在那里统一报，错误文案与配置文件路径一致。
+/// 这类问题在那里统一报，文案与配置文件里写错时一致。
 fn build_ad_hoc_config(args: &RunArgs) -> Result<Config, String> {
     use aoproxy_core::{AuthConfig, AuthKind, Rule};
 
     // 命令行参数对本机所有用户可见（`ps`），凭据因此也可以走环境变量；两边都给时
     // 以命令行为准。不用 clap 的 env 支持：那样变量设着却没用 --listen 时会报错。
-    let from_env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-    let mut auth_arg = args.auth.clone();
-    let mut token_arg = args.auth_token.clone();
+    //
+    // 每项都连同它的来处一起记着，写错了才说得清该改哪里。
+    let given = |value: &Option<String>, option: &'static str| value.clone().map(|v| (option, v));
+    let mut auth_arg = given(&args.auth, "--auth");
+    let mut token_arg = given(&args.auth_token, "--auth-token");
     if auth_arg.is_none() && token_arg.is_none() {
-        auth_arg = from_env("AOPROXY_AUTH");
-        token_arg = from_env("AOPROXY_AUTH_TOKEN");
+        auth_arg = from_env("AOPROXY_AUTH", std::env::var_os("AOPROXY_AUTH"))?;
+        token_arg = from_env("AOPROXY_AUTH_TOKEN", std::env::var_os("AOPROXY_AUTH_TOKEN"))?;
     }
-    let upstream_arg = args.upstream.clone().or_else(|| from_env("AOPROXY_UPSTREAM"));
+    let upstream_arg = match given(&args.upstream, "--upstream") {
+        Some(upstream) => Some(upstream),
+        None => from_env("AOPROXY_UPSTREAM", std::env::var_os("AOPROXY_UPSTREAM"))?,
+    };
 
     let listen = args.listen.clone().unwrap_or_default();
 
@@ -474,10 +555,10 @@ fn build_ad_hoc_config(args: &RunArgs) -> Result<Config, String> {
     let auth = match (&auth_arg, &token_arg) {
         // 命令行上的冲突 clap 已经挡住，这里是两个环境变量都设了。
         (Some(_), Some(_)) => return Err(tr("cli.auth_conflict").to_owned()),
-        (Some(pair), None) => {
+        (Some((source, pair)), None) => {
             let (user, pass) = pair
                 .split_once(':')
-                .ok_or_else(|| tr("cli.auth_format").to_owned())?;
+                .ok_or_else(|| tr_args("cli.auth_format", &[("source", source)]))?;
             AuthConfig {
                 kind: AuthKind::Basic,
                 username: Some(user.to_owned()),
@@ -485,7 +566,7 @@ fn build_ad_hoc_config(args: &RunArgs) -> Result<Config, String> {
                 token: None,
             }
         }
-        (None, Some(token)) => AuthConfig {
+        (None, Some((_, token))) => AuthConfig {
             kind: AuthKind::Token,
             username: None,
             password: None,
@@ -504,13 +585,14 @@ fn build_ad_hoc_config(args: &RunArgs) -> Result<Config, String> {
     };
 
     let upstream = match &upstream_arg {
-        Some(url) => parse_upstream_url(url)?,
+        Some((source, url)) => parse_upstream_url(url)
+            .map_err(|key| tr_args(key, &[("source", source)]))?,
         None => aoproxy_core::Upstream::default(),
     };
 
     let rule = Rule {
         id: "cli".to_owned(),
-        name: "CLI".to_owned(),
+        name: String::new(),
         enabled: true,
         mode,
         listen,
@@ -525,23 +607,41 @@ fn build_ad_hoc_config(args: &RunArgs) -> Result<Config, String> {
     Ok(config)
 }
 
+/// 读一个装凭据或上游的环境变量，没设返回 `None`。
+///
+/// 设了却是空的或不是 UTF-8 必须报错：密钥文件没读到、变量名拼错时常是这样，当成没设的话，
+/// 端口就悄无声息地不设防了。
+fn from_env(
+    name: &'static str,
+    value: Option<std::ffi::OsString>,
+) -> Result<Option<(&'static str, String)>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value.into_string() {
+        Ok(text) if !text.is_empty() => Ok(Some((name, text))),
+        _ => Err(tr_args("cli.env_unusable", &[("name", name)])),
+    }
+}
+
 /// 解析 `scheme://[user:pass@]host:port` 形式的上游地址。用户名密码按百分号编码解码，
 /// 与 curl、`HTTPS_PROXY` 的习惯一致。
 ///
-/// 报错时一概不附原文：里面可能有密码。
-fn parse_upstream_url(url: &str) -> Result<aoproxy_core::Upstream, String> {
+/// 出错时返回词条键，不附原文：里面可能有密码。
+fn parse_upstream_url(url: &str) -> Result<aoproxy_core::Upstream, &'static str> {
     use aoproxy_core::{Upstream, UpstreamKind};
 
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| tr("cli.upstream_format").to_owned())?;
+    if url.eq_ignore_ascii_case("direct") {
+        return Ok(Upstream::default());
+    }
+    let (scheme, rest) = url.split_once("://").ok_or("cli.upstream_format")?;
 
     let kind = match scheme.to_ascii_lowercase().as_str() {
         "direct" => return Ok(Upstream::default()),
         "http" => UpstreamKind::Http,
         "https" => UpstreamKind::Https,
         "socks5" | "socks5h" => UpstreamKind::Socks5,
-        _ => return Err(tr("cli.upstream_scheme").to_owned()),
+        _ => return Err("cli.upstream_scheme"),
     };
 
     // 凭据与地址之间用最后一个 '@' 分隔：密码里可能含 '@'，主机名不会。
@@ -551,15 +651,13 @@ fn parse_upstream_url(url: &str) -> Result<aoproxy_core::Upstream, String> {
     };
     let address = address.strip_suffix('/').unwrap_or(address);
     if address.is_empty() {
-        return Err(tr("cli.upstream_format").to_owned());
+        return Err("cli.upstream_format");
     }
 
     let (username, password) = match credentials {
         Some(cred) => {
-            let (u, p) = cred
-                .split_once(':')
-                .ok_or_else(|| tr("cli.upstream_auth_format").to_owned())?;
-            let decode = |s| percent_decode(s).ok_or_else(|| tr("cli.upstream_encoding").to_owned());
+            let (u, p) = cred.split_once(':').ok_or("cli.upstream_auth_format")?;
+            let decode = |s| aoproxy_core::percent::decode(s).ok_or("cli.upstream_encoding");
             (Some(decode(u)?), Some(decode(p)?))
         }
         None => (None, None),
@@ -571,22 +669,6 @@ fn parse_upstream_url(url: &str) -> Result<aoproxy_core::Upstream, String> {
         username,
         password,
     })
-}
-
-/// 百分号解码。`%` 后面不是两位十六进制数、或解出来不是 UTF-8 时返回 `None`。
-fn percent_decode(s: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut bytes = s.bytes();
-    while let Some(b) = bytes.next() {
-        if b != b'%' {
-            out.push(b);
-            continue;
-        }
-        let hi = (bytes.next()? as char).to_digit(16)?;
-        let lo = (bytes.next()? as char).to_digit(16)?;
-        out.push((hi * 16 + lo) as u8);
-    }
-    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]
@@ -728,6 +810,20 @@ mod tests {
         }
     }
 
+    /// 设了却用不了的凭据变量必须报错，且说得出是哪个：当成没设就等于不设防。
+    #[test]
+    fn unusable_environment_is_an_error() {
+        assert_eq!(from_env("X", None), Ok(None));
+        assert_eq!(from_env("X", Some("u:p".into())), Ok(Some(("X", "u:p".to_owned()))));
+        assert!(from_env("X", Some("".into())).unwrap_err().contains('X'));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bytes = std::ffi::OsString::from_vec(vec![b'u', b':', 0xff]);
+            assert!(from_env("X", Some(bytes)).is_err());
+        }
+    }
+
     // ── 参数 ───────────────────────────────────────────────
 
     /// 写错的级别与模式当场报错，而不是悄悄换成默认值。
@@ -761,6 +857,9 @@ mod tests {
         fn check(cmd: &clap::Command) {
             let about = cmd.get_about().map(ToString::to_string).unwrap_or_default();
             assert!(!about.is_empty() && !about.starts_with("help."), "{about}");
+            if cmd.get_name() == "help" {
+                return; // 它底下是各命令的副本
+            }
             for arg in cmd.get_arguments() {
                 let help = arg.get_help().map(ToString::to_string).unwrap_or_default();
                 assert!(!help.is_empty() && !help.starts_with("help."), "{}", arg.get_id());
@@ -769,7 +868,9 @@ mod tests {
         }
         for lang in Language::ALL {
             i18n::set_language(lang);
-            check(&localize_help(Cli::command()));
+            check(&localized_command());
+            // clap 自己的一致性检查，平时只在真正解析参数时才跑。
+            localized_command().debug_assert();
         }
     }
 }
